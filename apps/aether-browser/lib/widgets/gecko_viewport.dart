@@ -4,12 +4,11 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-/// Mounts a hardware-accelerated Mozilla GeckoView surface for a specific slot:
-/// `'primary'`, `'secondary'` (Split View), or `'glance'` (Zen Glance).
+/// Mounts a hardware-accelerated TextureView-backed Mozilla GeckoView surface
+/// for a specific slot: `'primary'`, `'secondary'` (Split View), or `'glance'`.
 ///
-/// On Android API 34+ Vulkan/HCPP devices `'primary'` and `'secondary'` use
-/// `BACKEND_SURFACE_VIEW` for zero-copy compositing; older devices and `'glance'`
-/// automatically fall back to `BACKEND_TEXTURE_VIEW` (TLHC).
+/// TextureView integrates cleanly with Flutter's `initSurfaceAndroidView` (TLHC)
+/// across Android 8–17 without SurfaceView black-frame or overlay issues.
 ///
 /// Always keep `'primary'` mounted under a stable `GlobalKey` so Split View,
 /// orientation flips, Space Lock, Start Page, and PiP transitions never destroy

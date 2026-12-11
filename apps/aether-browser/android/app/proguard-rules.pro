@@ -1,14 +1,13 @@
 # Keep explicit Android manifest & Flutter embedding entrypoints
 -keep class com.aether.aether_browser.MainActivity { *; }
 -keep class com.aether.aether_browser.MediaPlaybackService { *; }
+-keep class io.flutter.** { *; }
 
-# Keep JNI/annotation-marked entrypoints (supplements GeckoView & Flutter AAR consumer rules)
+# Keep Mozilla GeckoView & internal Gecko gfx/JNI/Binder classes intact
+# (GeckoView's AAR consumer rules do not cover all org.mozilla.gecko.gfx.* native lookups)
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
--keep @interface org.mozilla.gecko.annotation.WrapForJNI
--keep @org.mozilla.gecko.annotation.WrapForJNI class * { *; }
--keepclassmembers class * {
-    @org.mozilla.gecko.annotation.WrapForJNI *;
-}
+-keep class org.mozilla.** { *; }
+-keep interface org.mozilla.** { *; }
 -keep @androidx.annotation.Keep class * { *; }
 -keepclassmembers class * {
     @androidx.annotation.Keep *;
