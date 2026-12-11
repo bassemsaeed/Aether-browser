@@ -24,10 +24,16 @@ android {
         versionName = flutter.versionName
     }
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     packaging {
         jniLibs {
-            // Compress libxul.so & libflutter.so inside APK to reduce APK size by >50%.
-            useLegacyPackaging = true
+            // Uncompressed 16 KB page-aligned .so files enable direct APK mmap() on Android 15/16
+            // (faster cold launches, ~100 MB less on-device storage; pass -Paether.compressJniLibs=true
+            // for smaller compressed sideload APKs).
+            useLegacyPackaging = (project.findProperty("aether.compressJniLibs") as? String)?.toBoolean() == true
         }
         resources {
             excludes += setOf(

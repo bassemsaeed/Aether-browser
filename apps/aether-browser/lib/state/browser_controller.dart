@@ -1,10 +1,52 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/browser_models.dart';
 import '../services/gecko_bridge.dart';
+
+export '../models/browser_models.dart'
+    show
+        ActiveTabChromeState,
+        BackgroundMediaState,
+        GlanceOverlayState,
+        LayoutModeState;
+
+// Top-level isolate helpers (never capture controller state).
+String _encodeJsonTopLevel(Map<String, dynamic> payload) => jsonEncode(payload);
+
+Map<String, dynamic>? _decodeJsonTopLevel(String raw) {
+  final decoded = jsonDecode(raw);
+  return decoded is Map<String, dynamic> ? decoded : null;
+}
+
+Future<void> _atomicWriteJsonFileTopLevel(
+  ({String path, Map<String, dynamic> payload}) args,
+) async {
+  final file = File(args.path);
+  final parent = file.parent;
+  if (!parent.existsSync()) {
+    parent.createSync(recursive: true);
+  }
+  final tmp = File('${args.path}.tmp');
+  final encoded = jsonEncode(args.payload);
+  await tmp.writeAsString(encoded, flush: true);
+  await tmp.rename(args.path);
+}
+
+Future<Map<String, dynamic>?> _readJsonFileTopLevel(String path) async {
+  final file = File(path);
+  if (!file.existsSync()) return null;
+  final raw = await file.readAsString();
+  if (raw.isEmpty) return null;
+  final decoded = jsonDecode(raw);
+  return decoded is Map<String, dynamic> ? decoded : null;
+}
 
 class OmniboxSuggestion {
   const OmniboxSuggestion({
@@ -70,14 +112,34 @@ class PageContextMenuEvent {
   final String imageUrl;
 }
 
-class BrowserController extends ChangeNotifier {
-  BrowserController({GeckoBridge? bridge})
-      : _bridge = bridge ?? GeckoBridge.instance;
+class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
+  BrowserController({
+    GeckoBridge? bridge,
+    Directory? storageDirectory,
+    this.observeLifecycle = true,
+  })  : _bridge = bridge ?? GeckoBridge.instance,
+        _storageDirOverride = storageDirectory;
 
   final GeckoBridge _bridge;
+  final Directory? _storageDirOverride;
+  final bool observeLifecycle;
   final Random _rng = Random();
 
-  static const _kStorageKey = 'aether_zen_state_v2';
+  static const _kLegacyStorageKey = 'aether_zen_state_v2';
+  static const _kSliceBootKey = 'aether_slice_boot_v3';
+  static const _kSliceHistoryKey = 'aether_slice_history_v3';
+  static const _kSliceLibraryKey = 'aether_slice_library_v3';
+  static const _kSliceExtensionsKey = 'aether_slice_extensions_v3';
+
+  static const int _kHistoryCap = 500;
+  static const int _kDownloadsCap = 100;
+  static const int _kBlockedDomainsCap = 50;
+
+  // Hoisted static RegExp constants (zero per-keystroke RegExp recompilation).
+  static final RegExp _ipv4RegExp =
+      RegExp(r'^\d{1,3}(\.\d{1,3}){3}(:\d+)?(/.*)?$');
+  static final RegExp _domainRegExp =
+      RegExp(r'^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+([/:?#].*)?$');
 
   static const Set<String> _trackingParams = {
     'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
@@ -108,6 +170,18 @@ class BrowserController extends ChangeNotifier {
   Map<String, SiteBoost> _boosts = {};
   BrowserSettings _settings = const BrowserSettings();
 
+  // O(1) derived indices & caches (invalidated ONLY on structural mutations)
+  final Map<String, BrowserTab> _tabsById = {};
+  final Map<String, int> _tabIndexById = {};
+  final Map<String, BrowserSpace> _spacesById = {};
+  final Set<String> _bookmarkedUrls = {};
+  final Set<String> _allowlistedHostSet = {};
+  final Map<String, List<BrowserTab>> _tabsBySpaceCache = {};
+  List<BrowserTab>? _essentialTabsCache;
+  int _warmTabCount = 0;
+  int _sleepingTabCount = 0;
+  final Map<String, RegExp?> _routingRegExpCache = {};
+
   String _activeSpaceId = '';
   String _activeTabId = '';
   int _totalTrackersBlocked = 0;
@@ -117,18 +191,34 @@ class BrowserController extends ChangeNotifier {
   int _overlayHideCount = 0;
   bool _zapperActive = false;
 
-  // Isolated ValueNotifiers prevent high-frequency progress/theme/ad-block/toast rebuilds across the whole widget tree
+  // Scoped ValueNotifiers prevent unrelated rebuild storms across BrowserShell & chrome
   final ValueNotifier<({String themeMode, int accent})> themeNotifier =
       ValueNotifier((themeMode: 'dark', accent: 0xFF8C9EFF));
   final ValueNotifier<int> progressNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> blockedCountNotifier = ValueNotifier<int>(0);
   final ValueNotifier<String?> bannerNotifier = ValueNotifier<String?>(null);
 
+  final ValueNotifier<ActiveTabChromeState> activeTabChromeNotifier =
+      ValueNotifier<ActiveTabChromeState>(const ActiveTabChromeState());
+  final ValueNotifier<LayoutModeState> layoutModeNotifier =
+      ValueNotifier<LayoutModeState>(const LayoutModeState());
+  final ValueNotifier<double> splitRatioNotifier = ValueNotifier<double>(0.5);
+  final ValueNotifier<bool> bottomBarHiddenNotifier = ValueNotifier<bool>(false);
+  final ValueNotifier<GlanceOverlayState> glanceNotifier =
+      ValueNotifier<GlanceOverlayState>(const GlanceOverlayState());
+  final ValueNotifier<BackgroundMediaState> mediaNotifier =
+      ValueNotifier<BackgroundMediaState>(const BackgroundMediaState());
+  final ValueNotifier<int> downloadsVersionNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> tabsVersionNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> activeSpaceTabCountNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> alertsVersionNotifier = ValueNotifier<int>(0);
+
   // PiP & YouTube Pro / Global Media playback state
   bool _isInPipMode = false;
   bool _isMediaPlaying = false;
   bool _isMediaMuted = false;
   String _mediaTitle = '';
+  String _mediaArtist = '';
   String _mediaTabId = '';
   double _youtubeSpeed = 1.0;
   bool _youtubeLoop = false;
@@ -142,6 +232,7 @@ class BrowserController extends ChangeNotifier {
   String? _glanceUrl;
   String _glanceTitle = '';
   bool _glanceLoading = false;
+  int _glanceProgress = 0;
 
   // Zen Locked Spaces session unlock state (auto-relocks after 5m inactivity)
   final Set<String> _unlockedSpaceIds = {};
@@ -151,41 +242,69 @@ class BrowserController extends ChangeNotifier {
   PendingJsPrompt? _pendingJsPrompt;
   PageContextMenuEvent? _pendingContextMenu;
 
-  StreamSubscription<Map<String, dynamic>>? _eventSub;
+  // Persistence state: per-slice dirty flags, atomic file storage, coalescing lock
+  Directory? _storageDir;
+  bool _migratedFromLegacy = false;
+  bool _dirtyBoot = false;
+  bool _dirtyHistory = false;
+  bool _dirtyLibrary = false;
+  bool _dirtyExtensions = false;
+  bool _isSaving = false;
+  bool _savePending = false;
+  Future<void>? _hydrationFuture;
+  bool _observingLifecycle = false;
+
+  StreamSubscription<Map<Object?, Object?>>? _eventSub;
   Timer? _persistTimer;
+  Timer? _statsPersistTimer;
   Timer? _sleepTimer;
   Timer? _bannerTimer;
+  Timer? _findDebounceTimer;
+  String _lastFindQuery = '';
   bool _disposed = false;
 
-  // --- Getters ---
+  // --- Diagnostics for tests ---
+  @visibleForTesting
+  bool get hasDirtyBoot => _dirtyBoot;
+  @visibleForTesting
+  bool get hasDirtyHistory => _dirtyHistory;
+  @visibleForTesting
+  bool get hasDirtyLibrary => _dirtyLibrary;
+  @visibleForTesting
+  bool get hasDirtyExtensions => _dirtyExtensions;
+
+  // --- Getters (Zero-copy UnmodifiableListView / UnmodifiableMapView) ---
   bool get isInPipMode => _isInPipMode;
   bool get isMediaPlaying => _isMediaPlaying;
   bool get isMediaMuted => _isMediaMuted;
   String get mediaTitle => _mediaTitle;
+  String get mediaArtist => _mediaArtist;
   String get mediaTabId => _mediaTabId;
   bool get isMediaPlayingInBackground =>
       _isMediaPlaying &&
       _mediaTabId.isNotEmpty &&
       _mediaTabId != _activeTabId &&
-      _findTab(_mediaTabId) != null;
+      _tabsById.containsKey(_mediaTabId);
   double get youtubeSpeed => _youtubeSpeed;
   bool get youtubeLoop => _youtubeLoop;
-  List<BrowserSpace> get spaces => List.unmodifiable(_spaces);
-  List<TabFolder> get folders => List.unmodifiable(_folders);
-  List<BrowserTab> get allTabs => List.unmodifiable(_tabs);
-  List<BrowserTab> get closedTabs => List.unmodifiable(_closedTabs);
-  List<SpeedDialItem> get speedDials => List.unmodifiable(_speedDials);
-  List<BookmarkItem> get bookmarks => List.unmodifiable(_bookmarks);
-  List<HistoryEntry> get history => List.unmodifiable(_history);
-  List<DownloadItem> get downloads => List.unmodifiable(_downloads);
-  List<UserscriptRule> get userscripts => List.unmodifiable(_userscripts);
-  List<InstalledExtension> get extensions => List.unmodifiable(_extensions);
-  List<String> get allowlistedHosts => List.unmodifiable(_allowlistedHosts);
-  List<String> get customFilterRules => List.unmodifiable(_customFilterRules);
-  Map<String, bool> get forceDarkSites => Map.unmodifiable(_forceDarkSites);
+
+  List<BrowserSpace> get spaces => UnmodifiableListView(_spaces);
+  List<TabFolder> get folders => UnmodifiableListView(_folders);
+  List<BrowserTab> get allTabs => UnmodifiableListView(_tabs);
+  List<BrowserTab> get closedTabs => UnmodifiableListView(_closedTabs);
+  List<SpeedDialItem> get speedDials => UnmodifiableListView(_speedDials);
+  List<BookmarkItem> get bookmarks => UnmodifiableListView(_bookmarks);
+  List<HistoryEntry> get history => UnmodifiableListView(_history);
+  List<DownloadItem> get downloads => UnmodifiableListView(_downloads);
+  List<UserscriptRule> get userscripts => UnmodifiableListView(_userscripts);
+  List<InstalledExtension> get extensions => UnmodifiableListView(_extensions);
+  List<String> get allowlistedHosts => UnmodifiableListView(_allowlistedHosts);
+  List<String> get customFilterRules =>
+      UnmodifiableListView(_customFilterRules);
+  Map<String, bool> get forceDarkSites => UnmodifiableMapView(_forceDarkSites);
   Map<String, List<String>> get zappedSelectors =>
-      Map.unmodifiable(_zappedSelectors);
-  Map<String, SiteBoost> get boosts => Map.unmodifiable(_boosts);
+      UnmodifiableMapView(_zappedSelectors);
+  Map<String, SiteBoost> get boosts => UnmodifiableMapView(_boosts);
   BrowserSettings get settings => _settings;
 
   String get activeSpaceId => _activeSpaceId;
@@ -199,50 +318,56 @@ class BrowserController extends ChangeNotifier {
   String? get statusBanner => bannerNotifier.value;
 
   String? get splitTabId => _splitTabId;
-  bool get isSplitViewActive => _splitTabId != null && _findTab(_splitTabId!) != null;
+  bool get isSplitViewActive =>
+      _splitTabId != null && _tabsById.containsKey(_splitTabId!);
   bool get splitSideBySide => _splitSideBySide;
   double get splitRatio => _splitRatio;
-  BrowserTab? get splitTab => _splitTabId == null ? null : _findTab(_splitTabId!);
+  BrowserTab? get splitTab =>
+      _splitTabId == null ? null : _tabsById[_splitTabId!];
 
   String? get glanceUrl => _glanceUrl;
   bool get isGlanceOpen => _glanceUrl != null && _glanceUrl!.isNotEmpty;
   String get glanceTitle => _glanceTitle;
   bool get glanceLoading => _glanceLoading;
+  int get glanceProgress => _glanceProgress;
 
   PendingExtensionInstall? get pendingExtensionInstall =>
       _pendingExtensionInstall;
   PendingJsPrompt? get pendingJsPrompt => _pendingJsPrompt;
   PageContextMenuEvent? get pendingContextMenu => _pendingContextMenu;
 
-  BrowserSpace get activeSpace => _spaces.firstWhere(
-        (s) => s.id == _activeSpaceId,
-        orElse: () => _spaces.first,
-      );
+  BrowserSpace get activeSpace => _spacesById[_activeSpaceId] ?? _spaces.first;
 
-  BrowserTab get activeTab => _tabs.firstWhere(
-        (t) => t.id == _activeTabId,
-        orElse: () => _tabs.first,
-      );
+  BrowserTab get activeTab => _tabsById[_activeTabId] ?? _tabs.first;
 
   /// Zen Essentials: global super-pinned tiles shared across all normal spaces.
   List<BrowserTab> get essentialTabs {
-    final list = _tabs.where((t) => t.isEssential && !t.isPrivate).toList();
-    list.sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
-    return list;
+    final cached = _essentialTabsCache;
+    if (cached != null) return UnmodifiableListView(cached);
+    final list = _tabs.where((t) => t.isEssential && !t.isPrivate).toList()
+      ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+    _essentialTabsCache = list;
+    return UnmodifiableListView(list);
   }
 
   List<BrowserTab> tabsInSpace(String spaceId) {
-    final list = _tabs
-        .where((t) => t.spaceId == spaceId && !t.isEssential)
-        .toList();
-    list.sort((a, b) {
-      if (a.isPinned != b.isPinned) return a.isPinned ? -1 : 1;
-      return a.sortOrder.compareTo(b.sortOrder);
-    });
-    return list;
+    final cached = _tabsBySpaceCache[spaceId];
+    if (cached != null) return UnmodifiableListView(cached);
+    final list =
+        _tabs.where((t) => t.spaceId == spaceId && !t.isEssential).toList()
+          ..sort((a, b) {
+            if (a.isPinned != b.isPinned) return a.isPinned ? -1 : 1;
+            return a.sortOrder.compareTo(b.sortOrder);
+          });
+    _tabsBySpaceCache[spaceId] = list;
+    return UnmodifiableListView(list);
   }
 
   List<BrowserTab> get activeSpaceTabs => tabsInSpace(_activeSpaceId);
+
+  int tabCountInSpace(String spaceId) => tabsInSpace(spaceId).length;
+
+  int get activeSpaceTabCount => tabCountInSpace(_activeSpaceId);
 
   List<TabFolder> foldersInSpace(String spaceId, {String? parentFolderId}) {
     final list = _folders
@@ -262,22 +387,22 @@ class BrowserController extends ChangeNotifier {
   bool isSpaceCurrentlyLocked(BrowserSpace space) =>
       space.isLocked && !_unlockedSpaceIds.contains(space.id);
 
-  int get warmTabCount =>
-      _tabs.where((t) => !t.isSleeping && !t.isHomePage).length;
+  int get warmTabCount => _warmTabCount;
 
-  int get sleepingTabCount => _tabs.where((t) => t.isSleeping).length;
+  int get sleepingTabCount => _sleepingTabCount;
 
   bool isBookmarked(String url) =>
-      !url.startsWith('aether://') && _bookmarks.any((b) => b.url == url);
+      !url.startsWith('aether://') && _bookmarkedUrls.contains(url);
 
   String hostOf(String url) {
+    if (url.isEmpty || url == kHomeUrl || url == 'about:blank') return '';
     final h = Uri.tryParse(url)?.host.toLowerCase() ?? '';
     return h.startsWith('www.') ? h.substring(4) : h;
   }
 
   bool isSiteAllowlisted(String url) {
     final h = hostOf(url);
-    return h.isNotEmpty && _allowlistedHosts.contains(h);
+    return h.isNotEmpty && _allowlistedHostSet.contains(h);
   }
 
   bool isForceDarkForUrl(String url) {
@@ -311,27 +436,231 @@ class BrowserController extends ChangeNotifier {
     return '${prefix}_${ts}_$rand';
   }
 
-  // --- Initialization ---
+  // --- O(1) Cache Management ---
+
+  void _rebuildTabIndices() {
+    _tabsById.clear();
+    _tabIndexById.clear();
+    _tabsBySpaceCache.clear();
+    _essentialTabsCache = null;
+    int warm = 0;
+    int sleeping = 0;
+    for (int i = 0; i < _tabs.length; i++) {
+      final t = _tabs[i];
+      _tabsById[t.id] = t;
+      _tabIndexById[t.id] = i;
+      if (t.isSleeping) {
+        sleeping++;
+      } else if (!t.isHomePage) {
+        warm++;
+      }
+    }
+    _warmTabCount = warm;
+    _sleepingTabCount = sleeping;
+  }
+
+  void _invalidateTabListsCache() {
+    _tabsBySpaceCache.clear();
+    _essentialTabsCache = null;
+  }
+
+  void _rebuildSpaceIndices() {
+    _spacesById.clear();
+    _routingRegExpCache.clear();
+    for (final s in _spaces) {
+      _spacesById[s.id] = s;
+    }
+  }
+
+  void _rebuildBookmarkIndex() {
+    _bookmarkedUrls.clear();
+    for (final b in _bookmarks) {
+      _bookmarkedUrls.add(b.url);
+    }
+  }
+
+  void _rebuildAllowlistIndex() {
+    _allowlistedHostSet
+      ..clear()
+      ..addAll(_allowlistedHosts);
+  }
+
+  // --- Scoped ValueNotifier Sync Helpers ---
+
+  void _syncActiveTabChrome() {
+    if (_disposed || !_initialized || _tabs.isEmpty || _spaces.isEmpty) return;
+    final tab = activeTab;
+    final space = activeSpace;
+    final host = tab.displayHost;
+    final url = tab.url;
+    activeTabChromeNotifier.value = ActiveTabChromeState(
+      tabId: tab.id,
+      url: url,
+      title: tab.displayTitle,
+      host: host,
+      faviconUrl: tab.faviconUrl,
+      themeColorHex: tab.themeColorHex,
+      monogram: tab.monogram,
+      isLoading: tab.isLoading,
+      isSecure: tab.isSecure,
+      canGoBack: tab.canGoBack,
+      canGoForward: tab.canGoForward,
+      isYouTube: tab.isYouTube,
+      isReaderMode: tab.isReaderMode,
+      isHomePage: tab.isHomePage,
+      isPrivate: tab.isPrivate,
+      isSiteAllowlisted: isSiteAllowlisted(url),
+      isForceDark: isForceDarkForUrl(url),
+      zoomLevel: currentSiteZoom,
+      adBlockEnabled: _settings.adBlockEnabled,
+      youtubeAppMode: _settings.youtubeAppMode,
+      youtubeSpeed: _youtubeSpeed,
+      youtubeLoop: _youtubeLoop,
+      searchEngineName: _settings.activeSearchEngine.name,
+      spaceColorValue: space.colorValue,
+      spaceIsPrivate: space.isPrivate,
+    );
+  }
+
+  void _syncLayoutMode() {
+    if (_disposed) return;
+    if (!_initialized || _tabs.isEmpty || _spaces.isEmpty) {
+      layoutModeNotifier.value = LayoutModeState(
+        initialized: _initialized,
+        isPipMode: _isInPipMode,
+        isFullscreen: _isFullScreen,
+      );
+      return;
+    }
+    final tab = activeTab;
+    final space = activeSpace;
+    final spaceLocked = isSpaceCurrentlyLocked(space);
+    final showStatusStrip = !_isInPipMode &&
+        !_isFullScreen &&
+        !_findBarOpen &&
+        !tab.isHomePage &&
+        !spaceLocked;
+    layoutModeNotifier.value = LayoutModeState(
+      initialized: _initialized,
+      isPipMode: _isInPipMode,
+      isFullscreen: _isFullScreen,
+      isSplitView: isSplitViewActive,
+      splitHorizontal: _splitSideBySide,
+      isSpaceLocked: spaceLocked,
+      isFindBarOpen: _findBarOpen,
+      isHomePage: tab.isHomePage,
+      isCompactMode: _settings.compactMode,
+      autoHideBottomBar: _settings.autoHideBottomBar,
+      activeTabId: _activeTabId,
+      secondaryTabId: isSplitViewActive ? _splitTabId : null,
+      activeSpaceId: _activeSpaceId,
+      activeSpaceColorValue: space.colorValue,
+      showStatusStrip: showStatusStrip,
+      sidebarOnRight: _settings.sidebarOnRight,
+      engineOverlayHidden: engineOverlayHidden,
+      zapperActive: _zapperActive,
+      isPrivateSpace: space.isPrivate,
+    );
+  }
+
+  void _syncGlance() {
+    if (_disposed) return;
+    glanceNotifier.value = GlanceOverlayState(
+      isOpen: isGlanceOpen,
+      url: _glanceUrl ?? '',
+      title: _glanceTitle,
+      isLoading: _glanceLoading,
+      progress: _glanceProgress,
+    );
+  }
+
+  void _syncMedia() {
+    if (_disposed) return;
+    mediaNotifier.value = BackgroundMediaState(
+      isPlaying: _isMediaPlaying,
+      tabId: _mediaTabId,
+      title: _mediaTitle,
+      artist: _mediaArtist,
+      isBackground: isMediaPlayingInBackground,
+      isMuted: _isMediaMuted,
+    );
+  }
+
+  void _syncBottomBarHidden() {
+    if (_disposed) return;
+    bottomBarHiddenNotifier.value = _bottomBarHidden;
+  }
+
+  void _bumpTabsVersion() {
+    if (_disposed) return;
+    tabsVersionNotifier.value += 1;
+    if (_spaces.isNotEmpty) {
+      activeSpaceTabCountNotifier.value = activeSpaceTabCount;
+    }
+  }
+
+  void _bumpDownloadsVersion() {
+    if (_disposed) return;
+    downloadsVersionNotifier.value += 1;
+  }
+
+  void _bumpAlertsVersion() {
+    if (_disposed) return;
+    alertsVersionNotifier.value += 1;
+  }
+
+  void _syncAllScopedNotifiers({bool bumpTabs = false}) {
+    _syncActiveTabChrome();
+    _syncLayoutMode();
+    _syncBottomBarHidden();
+    _syncGlance();
+    _syncMedia();
+    if (bumpTabs) {
+      _bumpTabsVersion();
+    } else if (_spaces.isNotEmpty) {
+      activeSpaceTabCountNotifier.value = activeSpaceTabCount;
+    }
+  }
+
+  // --- App Lifecycle Observer (Flush on Pause/Inactive) ---
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_disposed) return;
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached) {
+      flushPersistence();
+    }
+  }
+
+  // --- Initialization (Cold-Start Waterfall Eliminated) ---
 
   Future<void> init() async {
     if (_initialized || _disposed) return;
-    await _loadFromStorage();
-    if (_disposed) return;
-    _ensureDefaults();
 
-    // Reconcile any downloads left in "downloading" state from a prior process kill
-    for (int i = 0; i < _downloads.length; i++) {
-      if (_downloads[i].status == 'downloading') {
-        _downloads[i] = _downloads[i].copyWith(status: 'failed');
-      }
+    if (observeLifecycle) {
+      try {
+        WidgetsBinding.instance.addObserver(this);
+        _observingLifecycle = true;
+      } catch (_) {}
     }
 
+    await _resolveStorageDirectory();
+    if (_disposed) return;
+
+    // Critical path: load ONLY tiny boot slice (or migrate legacy blob) first!
+    await _loadBootFromStorage();
+    if (_disposed) return;
+    _ensureBootDefaults();
+
     // Wake restored active tab immediately so it doesn't display a stale sleeping icon
-    final activeIdx = _tabs.indexWhere((t) => t.id == _activeTabId);
+    final activeIdx = _tabIndexById[_activeTabId] ?? -1;
     if (activeIdx != -1 &&
         !_tabs[activeIdx].isHomePage &&
         _tabs[activeIdx].isSleeping) {
       _tabs[activeIdx] = _tabs[activeIdx].copyWith(isSleeping: false);
+      _rebuildTabIndices();
     }
 
     _eventSub = _bridge.events.listen(_handleNativeEvent);
@@ -347,19 +676,61 @@ class BrowserController extends ChangeNotifier {
     blockedCountNotifier.value = activeTab.trackersBlocked;
 
     _initialized = true;
+    _syncAllScopedNotifiers(bumpTabs: true);
     notifyListeners();
 
-    await _syncPrivacyToEngine();
-    await _bridge.setDohConfig(_settings.dohProvider);
-    await _syncViewportBackgroundColor();
-    await _syncCoreExtensionConfig();
-    await _bridge.setMediaOptions(
+    // Kick off deferred hydration of history, library, and extensions in background
+    if (!_migratedFromLegacy) {
+      _hydrationFuture = _hydrateDeferredSlices();
+    } else {
+      // Migration populated all slices; persist new per-slice files asynchronously
+      _schedulePersist(boot: true, history: true, library: true, extensions: true);
+      _hydrationFuture = Future<void>.value();
+    }
+
+    // Fire 1 batched bootstrapEngineConfig IN PARALLEL with initial intent + active tab attach!
+    // NOTE: refreshExtensions() is removed from init() — ExtensionsScreen loads lazily.
+    await Future.wait([
+      _bootstrapEngineConfig(),
+      _handleInitialIntentOrAttach(),
+    ]);
+  }
+
+  /// Waits for deferred slices (`history`, `library`, `extensions`) to finish loading.
+  Future<void> ensureHydrated() async {
+    await (_hydrationFuture ?? Future<void>.value());
+  }
+
+  Future<void> _bootstrapEngineConfig() async {
+    final bgColor = _resolveViewportBackgroundColor();
+    final coreConfig = _bridge.buildCoreExtensionConfigPayload(
+      adBlockEnabled: _settings.adBlockEnabled,
+      cosmeticAdBlock: _settings.cosmeticAdBlock,
+      allowlistedHosts: _allowlistedHosts,
+      customFilterRules: _customFilterRules,
+      forceDarkGlobal: _settings.forceDarkGlobal,
+      forceDarkSites: _forceDarkSites,
+      zappedSelectors: _zappedSelectors,
+      boosts: _boosts,
+      userscripts: _userscripts,
+      youtubeAppMode: _settings.youtubeAppMode,
+      youtubeBackgroundPlay: _settings.youtubeBackgroundPlay,
+    );
+    await _bridge.bootstrapEngineConfig(
+      etpLevel: _settings.etpLevel,
+      httpsOnly: _settings.httpsOnly,
+      colorScheme: _settings.themeMode,
+      dohMode: _settings.dohProvider,
+      viewportBgColor: bgColor,
       backgroundPlay: _settings.youtubeBackgroundPlay,
       autoPip: _settings.youtubeAutoPip,
+      autoHideChromeEnabled:
+          _settings.autoHideBottomBar || _settings.compactMode,
+      coreConfig: coreConfig,
     );
-    await refreshExtensions();
-    if (_disposed) return;
+  }
 
+  Future<void> _handleInitialIntentOrAttach() async {
     final intentUrl = await _bridge.getInitialIntentUrl();
     if (_disposed) return;
     if (intentUrl != null && intentUrl.isNotEmpty) {
@@ -369,7 +740,7 @@ class BrowserController extends ChangeNotifier {
     }
   }
 
-  void _ensureDefaults() {
+  void _ensureBootDefaults() {
     if (_spaces.isEmpty) {
       _spaces = [
         const BrowserSpace(
@@ -410,12 +781,15 @@ class BrowserController extends ChangeNotifier {
         ),
       ];
     }
+    _rebuildSpaceIndices();
 
-    if (!_spaces.any((s) => s.id == _activeSpaceId)) {
+    if (!_spacesById.containsKey(_activeSpaceId)) {
       _activeSpaceId = _spaces.first.id;
     }
 
-    if (_tabs.isEmpty || !tabsInSpace(_activeSpaceId).any((_) => true)) {
+    _rebuildTabIndices();
+
+    if (_tabs.isEmpty || tabsInSpace(_activeSpaceId).isEmpty) {
       final now = DateTime.now().millisecondsSinceEpoch;
       final homeTab = BrowserTab(
         id: _genId('tab'),
@@ -425,9 +799,10 @@ class BrowserController extends ChangeNotifier {
       );
       _tabs.add(homeTab);
       _activeTabId = homeTab.id;
+      _rebuildTabIndices();
     }
 
-    if (!_tabs.any((t) => t.id == _activeTabId)) {
+    if (!_tabsById.containsKey(_activeTabId)) {
       _activeTabId = activeSpaceTabs.isNotEmpty
           ? activeSpaceTabs.first.id
           : _tabs.first.id;
@@ -480,6 +855,12 @@ class BrowserController extends ChangeNotifier {
       ];
     }
 
+    _ensureDefaultUserscripts();
+    _rebuildBookmarkIndex();
+    _rebuildAllowlistIndex();
+  }
+
+  void _ensureDefaultUserscripts() {
     if (_userscripts.isEmpty) {
       _userscripts = [
         const UserscriptRule(
@@ -504,165 +885,455 @@ class BrowserController extends ChangeNotifier {
     }
   }
 
-  // --- Persistence ---
+  // --- Per-Slice Atomic Persistence + Auto-Migration + Isolate.run ---
 
-  Future<void> _loadFromStorage() async {
+  Future<void> _resolveStorageDirectory() async {
+    if (_storageDirOverride != null) {
+      _storageDir = _storageDirOverride;
+      return;
+    }
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString(_kStorageKey);
-      if (raw == null || raw.isEmpty) return;
-      final data = jsonDecode(raw) as Map<String, dynamic>;
-
-      if (data['spaces'] is List) {
-        _spaces = (data['spaces'] as List)
-            .whereType<Map<String, dynamic>>()
-            .map(BrowserSpace.fromJson)
-            .toList();
+      final path = await _bridge.getStorageDirectory();
+      if (path != null && path.isNotEmpty) {
+        _storageDir = Directory('$path/aether_state');
       }
-      if (data['folders'] is List) {
-        _folders = (data['folders'] as List)
-            .whereType<Map<String, dynamic>>()
-            .map(TabFolder.fromJson)
-            .toList();
-      }
-      if (data['tabs'] is List) {
-        _tabs = (data['tabs'] as List)
-            .whereType<Map<String, dynamic>>()
-            .map(BrowserTab.fromJson)
-            .where((t) => !t.isPrivate)
-            .toList();
-      }
-      if (data['speedDials'] is List) {
-        _speedDials = (data['speedDials'] as List)
-            .whereType<Map<String, dynamic>>()
-            .map(SpeedDialItem.fromJson)
-            .toList();
-      }
-      if (data['bookmarks'] is List) {
-        _bookmarks = (data['bookmarks'] as List)
-            .whereType<Map<String, dynamic>>()
-            .map(BookmarkItem.fromJson)
-            .toList();
-      }
-      if (data['history'] is List) {
-        _history = (data['history'] as List)
-            .whereType<Map<String, dynamic>>()
-            .map(HistoryEntry.fromJson)
-            .toList();
-      }
-      if (data['downloads'] is List) {
-        _downloads = (data['downloads'] as List)
-            .whereType<Map<String, dynamic>>()
-            .map(DownloadItem.fromJson)
-            .toList();
-      }
-      if (data['userscripts'] is List) {
-        _userscripts = (data['userscripts'] as List)
-            .whereType<Map<String, dynamic>>()
-            .map(UserscriptRule.fromJson)
-            .toList();
-      }
-      if (data['allowlistedHosts'] is List) {
-        _allowlistedHosts = (data['allowlistedHosts'] as List)
-            .map((e) => e.toString())
-            .toList();
-      }
-      if (data['customFilterRules'] is List) {
-        _customFilterRules = (data['customFilterRules'] as List)
-            .map((e) => e.toString())
-            .toList();
-      }
-      if (data['forceDarkSites'] is Map) {
-        _forceDarkSites = (data['forceDarkSites'] as Map)
-            .map((k, v) => MapEntry(k.toString(), v == true));
-      }
-      if (data['zappedSelectors'] is Map) {
-        _zappedSelectors = (data['zappedSelectors'] as Map).map(
-          (k, v) => MapEntry(
-            k.toString(),
-            (v is List) ? v.map((e) => e.toString()).toList() : <String>[],
-          ),
-        );
-      }
-      if (data['boosts'] is Map) {
-        _boosts = (data['boosts'] as Map).map(
-          (k, v) => MapEntry(
-            k.toString(),
-            v is Map<String, dynamic>
-                ? SiteBoost.fromJson(v)
-                : const SiteBoost(enabled: false),
-          ),
-        );
-      }
-      if (data['settings'] is Map<String, dynamic>) {
-        _settings =
-            BrowserSettings.fromJson(data['settings'] as Map<String, dynamic>);
-      }
-      _activeSpaceId = (data['activeSpaceId'] as String?) ?? '';
-      _activeTabId = (data['activeTabId'] as String?) ?? '';
-      _totalTrackersBlocked = (data['totalTrackersBlocked'] as int?) ?? 0;
     } catch (e) {
-      debugPrint('[BrowserController] load error: $e');
+      debugPrint('[BrowserController] storage dir resolution failed: $e');
     }
   }
 
-  void _schedulePersist() {
-    _persistTimer?.cancel();
-    _persistTimer = Timer(const Duration(milliseconds: 450), _saveToStorage);
+  String _sliceFilePath(String filename) => '${_storageDir!.path}/$filename';
+
+  Future<Map<String, dynamic>?> _readSlice(
+    String filename,
+    String prefsKey,
+  ) async {
+    try {
+      if (_storageDir != null) {
+        final path = _sliceFilePath(filename);
+        final file = File(path);
+        if (file.existsSync()) {
+          return await Isolate.run(() => _readJsonFileTopLevel(path));
+        }
+        return null;
+      }
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(prefsKey);
+      if (raw == null || raw.isEmpty) return null;
+      if (raw.length > 8192) {
+        return await Isolate.run(() => _decodeJsonTopLevel(raw));
+      }
+      return _decodeJsonTopLevel(raw);
+    } catch (e) {
+      debugPrint('[BrowserController] read slice $filename error: $e');
+      return null;
+    }
   }
 
-  Future<void> _saveToStorage() async {
+  Future<void> _writeSlice(
+    String filename,
+    String prefsKey,
+    Map<String, dynamic> payload,
+  ) async {
     try {
+      if (_storageDir != null) {
+        final path = _sliceFilePath(filename);
+        await Isolate.run(
+          () => _atomicWriteJsonFileTopLevel((path: path, payload: payload)),
+        );
+        return;
+      }
       final prefs = await SharedPreferences.getInstance();
-      final payload = {
-        'spaces': _spaces.map((s) => s.toJson()).toList(),
-        'folders': _folders.map((f) => f.toJson()).toList(),
-        'tabs': _tabs.where((t) => !t.isPrivate).map((t) => t.toJson()).toList(),
-        'speedDials': _speedDials.map((s) => s.toJson()).toList(),
-        'bookmarks': _bookmarks.map((b) => b.toJson()).toList(),
-        'history': _history.take(300).map((h) => h.toJson()).toList(),
-        'downloads': _downloads.take(100).map((d) => d.toJson()).toList(),
-        'userscripts': _userscripts.map((u) => u.toJson()).toList(),
-        'allowlistedHosts': _allowlistedHosts,
-        'customFilterRules': _customFilterRules,
-        'forceDarkSites': _forceDarkSites,
-        'zappedSelectors': _zappedSelectors,
-        'boosts': _boosts.map((k, v) => MapEntry(k, v.toJson())),
-        'settings': _settings.toJson(),
-        'activeSpaceId': activeSpace.isPrivate
-            ? _spaces
-                .firstWhere((s) => !s.isPrivate, orElse: () => _spaces.first)
-                .id
-            : _activeSpaceId,
-        'activeTabId': activeTab.isPrivate ? '' : _activeTabId,
-        'totalTrackersBlocked': _totalTrackersBlocked,
-      };
-      await prefs.setString(_kStorageKey, jsonEncode(payload));
+      final encoded = await Isolate.run(() => _encodeJsonTopLevel(payload));
+      await prefs.setString(prefsKey, encoded);
+    } catch (e) {
+      debugPrint('[BrowserController] write slice $filename error: $e');
+    }
+  }
+
+  Future<void> _loadBootFromStorage() async {
+    try {
+      final bootData = await _readSlice('boot.json', _kSliceBootKey);
+      if (bootData != null) {
+        _applyBootData(bootData);
+        return;
+      }
+
+      // Automatic one-time migration from legacy monolithic SharedPreferences blob
+      final prefs = await SharedPreferences.getInstance();
+      final legacyRaw = prefs.getString(_kLegacyStorageKey);
+      if (legacyRaw == null || legacyRaw.isEmpty) return;
+
+      final data = legacyRaw.length > 8192
+          ? await Isolate.run(() => _decodeJsonTopLevel(legacyRaw))
+          : _decodeJsonTopLevel(legacyRaw);
+      if (data == null) return;
+
+      _applyBootData(data);
+      _applyHistoryData(data);
+      _applyLibraryData(data);
+      _applyExtensionsData(data);
+      _migratedFromLegacy = true;
+    } catch (e) {
+      debugPrint('[BrowserController] boot load error: $e');
+    }
+  }
+
+  Future<void> _hydrateDeferredSlices() async {
+    try {
+      final results = await Future.wait([
+        _readSlice('extensions.json', _kSliceExtensionsKey),
+        _readSlice('library.json', _kSliceLibraryKey),
+        _readSlice('history.json', _kSliceHistoryKey),
+      ]);
+      if (_disposed) return;
+
+      final extData = results[0];
+      final libData = results[1];
+      final histData = results[2];
+
+      bool extUpdated = false;
+      bool libUpdated = false;
+      bool histUpdated = false;
+
+      if (extData != null) {
+        _applyExtensionsData(extData);
+        _ensureDefaultUserscripts();
+        _rebuildAllowlistIndex();
+        extUpdated = true;
+      }
+      if (libData != null) {
+        _applyLibraryData(libData);
+        _rebuildBookmarkIndex();
+        libUpdated = true;
+      }
+      if (histData != null) {
+        _applyHistoryData(histData);
+        histUpdated = true;
+      }
+
+      if (extUpdated) {
+        _syncActiveTabChrome();
+        unawaited(_syncCoreExtensionConfig());
+      }
+      if (libUpdated) {
+        _bumpDownloadsVersion();
+      }
+      if (extUpdated || libUpdated || histUpdated) {
+        notifyListeners();
+      }
+    } catch (e) {
+      debugPrint('[BrowserController] deferred hydration error: $e');
+    }
+  }
+
+  void _applyBootData(Map<String, dynamic> data) {
+    if (data['spaces'] is List) {
+      _spaces = (data['spaces'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(BrowserSpace.fromJson)
+          .toList();
+    }
+    if (data['folders'] is List) {
+      _folders = (data['folders'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(TabFolder.fromJson)
+          .toList();
+    }
+    if (data['tabs'] is List) {
+      _tabs = (data['tabs'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(BrowserTab.fromJson)
+          .where((t) => !t.isPrivate)
+          .toList();
+    }
+    if (data['speedDials'] is List) {
+      _speedDials = (data['speedDials'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(SpeedDialItem.fromJson)
+          .toList();
+    }
+    if (data['settings'] is Map<String, dynamic>) {
+      _settings =
+          BrowserSettings.fromJson(data['settings'] as Map<String, dynamic>);
+    }
+    _activeSpaceId = (data['activeSpaceId'] as String?) ?? '';
+    _activeTabId = (data['activeTabId'] as String?) ?? '';
+    _totalTrackersBlocked = (data['totalTrackersBlocked'] as int?) ?? 0;
+  }
+
+  void _applyHistoryData(Map<String, dynamic> data) {
+    if (data['history'] is List) {
+      final loaded = (data['history'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(HistoryEntry.fromJson)
+          .take(_kHistoryCap)
+          .toList();
+      if (_history.isEmpty) {
+        _history = loaded;
+      } else {
+        final seen = _history.map((h) => h.url).toSet();
+        for (final entry in loaded) {
+          if (_history.length >= _kHistoryCap) break;
+          if (seen.add(entry.url)) _history.add(entry);
+        }
+      }
+    }
+  }
+
+  void _applyLibraryData(Map<String, dynamic> data) {
+    if (data['bookmarks'] is List) {
+      final loaded = (data['bookmarks'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(BookmarkItem.fromJson)
+          .toList();
+      if (_bookmarks.isEmpty) {
+        _bookmarks = loaded;
+      } else {
+        final seen = _bookmarks.map((b) => b.url).toSet();
+        for (final bm in loaded) {
+          if (seen.add(bm.url)) _bookmarks.add(bm);
+        }
+      }
+    }
+    if (data['downloads'] is List) {
+      final loaded = (data['downloads'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(DownloadItem.fromJson)
+          .take(_kDownloadsCap)
+          .toList();
+      // Reconcile any downloads left in "downloading" state from a prior process kill
+      for (int i = 0; i < loaded.length; i++) {
+        if (loaded[i].status == 'downloading') {
+          loaded[i] = loaded[i].copyWith(status: 'failed');
+        }
+      }
+      if (_downloads.isEmpty) {
+        _downloads = loaded;
+      } else {
+        final seen = _downloads.map((d) => d.id).toSet();
+        for (final dl in loaded) {
+          if (_downloads.length >= _kDownloadsCap) break;
+          if (seen.add(dl.id)) _downloads.add(dl);
+        }
+      }
+    }
+  }
+
+  void _applyExtensionsData(Map<String, dynamic> data) {
+    if (data['userscripts'] is List) {
+      _userscripts = (data['userscripts'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(UserscriptRule.fromJson)
+          .toList();
+    }
+    if (data['allowlistedHosts'] is List) {
+      _allowlistedHosts =
+          (data['allowlistedHosts'] as List).map((e) => e.toString()).toList();
+    }
+    if (data['customFilterRules'] is List) {
+      _customFilterRules =
+          (data['customFilterRules'] as List).map((e) => e.toString()).toList();
+    }
+    if (data['forceDarkSites'] is Map) {
+      _forceDarkSites = (data['forceDarkSites'] as Map)
+          .map((k, v) => MapEntry(k.toString(), v == true));
+    }
+    if (data['zappedSelectors'] is Map) {
+      _zappedSelectors = (data['zappedSelectors'] as Map).map(
+        (k, v) => MapEntry(
+          k.toString(),
+          (v is List) ? v.map((e) => e.toString()).toList() : <String>[],
+        ),
+      );
+    }
+    if (data['boosts'] is Map) {
+      _boosts = (data['boosts'] as Map).map(
+        (k, v) => MapEntry(
+          k.toString(),
+          v is Map<String, dynamic>
+              ? SiteBoost.fromJson(v)
+              : const SiteBoost(enabled: false),
+        ),
+      );
+    }
+  }
+
+  void _schedulePersist({
+    bool boot = false,
+    bool history = false,
+    bool library = false,
+    bool extensions = false,
+  }) {
+    if (boot) _dirtyBoot = true;
+    if (history) _dirtyHistory = true;
+    if (library) _dirtyLibrary = true;
+    if (extensions) _dirtyExtensions = true;
+    if (!_dirtyBoot && !_dirtyHistory && !_dirtyLibrary && !_dirtyExtensions) {
+      return;
+    }
+    if (_disposed) return;
+    _persistTimer?.cancel();
+    _persistTimer = Timer(const Duration(milliseconds: 450), _saveDirtySlices);
+  }
+
+  /// Flushes tracker-blocked totals lazily on a 20s window (or on AppLifecycleState.paused)
+  /// instead of rewriting disk storage on every blocked ad/tracker.
+  void _scheduleStatsPersist() {
+    _dirtyBoot = true;
+    if (_disposed) return;
+    if (_statsPersistTimer?.isActive == true) return;
+    _statsPersistTimer = Timer(const Duration(seconds: 20), _saveDirtySlices);
+  }
+
+  /// Flushes all dirty persistence slices immediately (safe to call on lifecycle pause).
+  Future<void> flushPersistence() async {
+    _persistTimer?.cancel();
+    _statsPersistTimer?.cancel();
+    await _saveDirtySlices();
+  }
+
+  Future<void> _saveDirtySlices() async {
+    if (!_dirtyBoot && !_dirtyHistory && !_dirtyLibrary && !_dirtyExtensions) {
+      return;
+    }
+    if (_isSaving) {
+      _savePending = true;
+      return;
+    }
+    _isSaving = true;
+    try {
+      do {
+        _savePending = false;
+        final writeBoot = _dirtyBoot;
+        final writeHistory = _dirtyHistory;
+        final writeLibrary = _dirtyLibrary;
+        final writeExtensions = _dirtyExtensions;
+
+        _dirtyBoot = false;
+        _dirtyHistory = false;
+        _dirtyLibrary = false;
+        _dirtyExtensions = false;
+
+        final writes = <Future<void>>[];
+
+        if (writeBoot && _spaces.isNotEmpty && _tabs.isNotEmpty) {
+          final bootPayload = <String, dynamic>{
+            'spaces': _spaces.map((s) => s.toJson()).toList(),
+            'folders': _folders.map((f) => f.toJson()).toList(),
+            'tabs':
+                _tabs.where((t) => !t.isPrivate).map((t) => t.toJson()).toList(),
+            'speedDials': _speedDials.map((s) => s.toJson()).toList(),
+            'settings': _settings.toJson(),
+            'activeSpaceId': activeSpace.isPrivate
+                ? _spaces
+                    .firstWhere((s) => !s.isPrivate, orElse: () => _spaces.first)
+                    .id
+                : _activeSpaceId,
+            'activeTabId': activeTab.isPrivate ? '' : _activeTabId,
+            'totalTrackersBlocked': _totalTrackersBlocked,
+          };
+          writes.add(_writeSlice('boot.json', _kSliceBootKey, bootPayload));
+        }
+
+        if (writeHistory) {
+          final historyPayload = <String, dynamic>{
+            'history':
+                _history.take(_kHistoryCap).map((h) => h.toJson()).toList(),
+          };
+          writes.add(
+            _writeSlice('history.json', _kSliceHistoryKey, historyPayload),
+          );
+        }
+
+        if (writeLibrary) {
+          final libraryPayload = <String, dynamic>{
+            'bookmarks': _bookmarks.map((b) => b.toJson()).toList(),
+            'downloads':
+                _downloads.take(_kDownloadsCap).map((d) => d.toJson()).toList(),
+          };
+          writes.add(
+            _writeSlice('library.json', _kSliceLibraryKey, libraryPayload),
+          );
+        }
+
+        if (writeExtensions) {
+          final extPayload = <String, dynamic>{
+            'userscripts': _userscripts.map((u) => u.toJson()).toList(),
+            'allowlistedHosts': List<String>.from(_allowlistedHosts),
+            'customFilterRules': List<String>.from(_customFilterRules),
+            'forceDarkSites': Map<String, bool>.from(_forceDarkSites),
+            'zappedSelectors': _zappedSelectors.map(
+              (k, v) => MapEntry(k, List<String>.from(v)),
+            ),
+            'boosts': _boosts.map((k, v) => MapEntry(k, v.toJson())),
+          };
+          writes.add(
+            _writeSlice('extensions.json', _kSliceExtensionsKey, extPayload),
+          );
+        }
+
+        if (writes.isNotEmpty) {
+          await Future.wait(writes);
+        }
+
+        if (_migratedFromLegacy) {
+          _migratedFromLegacy = false;
+          try {
+            final prefs = await SharedPreferences.getInstance();
+            await prefs.remove(_kLegacyStorageKey);
+          } catch (_) {}
+        }
+      } while (_savePending ||
+          _dirtyBoot ||
+          _dirtyHistory ||
+          _dirtyLibrary ||
+          _dirtyExtensions);
     } catch (e) {
       debugPrint('[BrowserController] save error: $e');
+    } finally {
+      _isSaving = false;
     }
   }
 
-  // --- Native Engine Events ---
+  // --- Native Engine Events (Zero-copy Map<Object?, Object?>) ---
 
-  void _handleNativeEvent(Map<String, dynamic> event) {
+  @visibleForTesting
+  void handleNativeEventForTest(Map<Object?, Object?> event) =>
+      _handleNativeEvent(event);
+
+  void _handleNativeEvent(Map<Object?, Object?> event) {
     if (_disposed) return;
     final type = event['type'] as String? ?? '';
     final tabId = event['tabId'] as String? ?? '';
 
     if (tabId == '__glance__') {
       if (type == 'locationChange') {
-        _glanceUrl = event['url'] as String? ?? _glanceUrl;
-        notifyListeners();
+        final nextUrl = event['url'] as String? ?? _glanceUrl;
+        if (nextUrl != _glanceUrl) {
+          _glanceUrl = nextUrl;
+          _syncGlance();
+        }
       } else if (type == 'titleChange') {
-        _glanceTitle = event['title'] as String? ?? _glanceTitle;
-        notifyListeners();
+        final nextTitle = event['title'] as String? ?? _glanceTitle;
+        if (nextTitle != _glanceTitle) {
+          _glanceTitle = nextTitle;
+          _syncGlance();
+        }
       } else if (type == 'pageStart') {
         _glanceLoading = true;
-        notifyListeners();
+        _glanceProgress = 12;
+        _syncGlance();
+      } else if (type == 'progressChange') {
+        final nextProgress = (event['progress'] as num?)?.toInt() ?? 0;
+        if (nextProgress != _glanceProgress) {
+          _glanceProgress = nextProgress;
+          _syncGlance();
+        }
       } else if (type == 'pageStop') {
         _glanceLoading = false;
-        notifyListeners();
+        _glanceProgress = 100;
+        _syncGlance();
       }
       return;
     }
@@ -672,18 +1343,23 @@ class BrowserController extends ChangeNotifier {
         final url = event['url'] as String? ?? '';
         if (url.isEmpty || url == 'about:blank') return;
         bool resetBlocked = false;
-        _updateTab(tabId, (t) {
-          final isNewOrigin = t.displayHost != hostOf(url);
-          if (isNewOrigin && tabId == _activeTabId) resetBlocked = true;
-          return t.copyWith(
-            url: url,
-            isSleeping: false,
-            isReaderMode: false,
-            trackersBlocked: isNewOrigin ? 0 : t.trackersBlocked,
-            blockedDomains: isNewOrigin ? const [] : t.blockedDomains,
-            lastActiveAt: DateTime.now().millisecondsSinceEpoch,
-          );
-        });
+        final newHost = hostOf(url);
+        _updateTab(
+          tabId,
+          (t) {
+            final isNewOrigin = t.displayHost != newHost;
+            if (isNewOrigin && tabId == _activeTabId) resetBlocked = true;
+            return t.copyWith(
+              url: url,
+              isSleeping: false,
+              isReaderMode: false,
+              trackersBlocked: isNewOrigin ? 0 : t.trackersBlocked,
+              blockedDomains: isNewOrigin ? const [] : t.blockedDomains,
+              lastActiveAt: DateTime.now().millisecondsSinceEpoch,
+            );
+          },
+          persist: true,
+        );
         if (resetBlocked) blockedCountNotifier.value = 0;
         final tab = _findTab(tabId);
         if (tab != null && !tab.isPrivate) {
@@ -694,7 +1370,7 @@ class BrowserController extends ChangeNotifier {
       case 'titleChange':
         final title = (event['title'] as String? ?? '').trim();
         if (title.isEmpty) return;
-        _updateTab(tabId, (t) => t.copyWith(title: title));
+        _updateTab(tabId, (t) => t.copyWith(title: title), persist: true);
         final tab = _findTab(tabId);
         if (tab != null && !tab.isPrivate && !tab.isHomePage) {
           _recordHistory(tab.url, title, incrementCount: false);
@@ -703,40 +1379,58 @@ class BrowserController extends ChangeNotifier {
 
       case 'progressChange':
         final progress = (event['progress'] as num?)?.toInt() ?? 0;
-        if (tabId == _activeTabId) {
+        if (tabId == _activeTabId && progressNotifier.value != progress) {
           progressNotifier.value = progress;
         }
         break;
 
       case 'pageStart':
         if (tabId == _activeTabId) progressNotifier.value = 12;
-        _updateTab(tabId, (t) => t.copyWith(isLoading: true, progress: 12));
+        _updateTab(
+          tabId,
+          (t) => t.copyWith(isLoading: true, progress: 12),
+          persist: false,
+          notifyGlobal: false,
+        );
         break;
 
       case 'pageStop':
         if (tabId == _activeTabId) progressNotifier.value = 100;
-        _updateTab(tabId, (t) => t.copyWith(isLoading: false, progress: 100));
+        _updateTab(
+          tabId,
+          (t) => t.copyWith(isLoading: false, progress: 100),
+          persist: false,
+          notifyGlobal: false,
+        );
         break;
 
       case 'pipChanged':
-        _isInPipMode = event['active'] as bool? ?? false;
-        notifyListeners();
+        final nextPip = event['active'] as bool? ?? false;
+        if (_isInPipMode != nextPip) {
+          _isInPipMode = nextPip;
+          _syncLayoutMode();
+          notifyListeners();
+        }
         break;
 
       case 'mediaState':
-        _isMediaPlaying = event['playing'] as bool? ?? false;
+        final nextPlaying = event['playing'] as bool? ?? false;
         final nextTitle = event['title'] as String? ?? '';
-        if (nextTitle.isNotEmpty) _mediaTitle = nextTitle;
-        if (event.containsKey('muted')) {
-          _isMediaMuted = event['muted'] as bool? ?? false;
-        }
+        final nextArtist = event['artist'] as String? ?? '';
+        final nextMuted = event.containsKey('muted')
+            ? (event['muted'] as bool? ?? false)
+            : _isMediaMuted;
         final incomingTabId = event['tabId'] as String? ?? '';
-        if (incomingTabId.isNotEmpty) {
-          _mediaTabId = incomingTabId;
-        } else if (!_isMediaPlaying) {
-          _mediaTabId = '';
-        }
-        notifyListeners();
+        final nextTabId = incomingTabId.isNotEmpty
+            ? incomingTabId
+            : (nextPlaying ? _mediaTabId : '');
+
+        _isMediaPlaying = nextPlaying;
+        if (nextTitle.isNotEmpty) _mediaTitle = nextTitle;
+        if (nextArtist.isNotEmpty || !nextPlaying) _mediaArtist = nextArtist;
+        _isMediaMuted = nextMuted;
+        _mediaTabId = nextTabId;
+        _syncMedia();
         break;
 
       case 'navigationState':
@@ -746,6 +1440,8 @@ class BrowserController extends ChangeNotifier {
             canGoBack: (event['canGoBack'] as bool?) ?? t.canGoBack,
             canGoForward: (event['canGoForward'] as bool?) ?? t.canGoForward,
           ),
+          persist: false,
+          notifyGlobal: false,
         );
         break;
 
@@ -753,60 +1449,76 @@ class BrowserController extends ChangeNotifier {
         _updateTab(
           tabId,
           (t) => t.copyWith(isSecure: event['isSecure'] as bool? ?? false),
+          persist: false,
+          notifyGlobal: false,
+        );
+        break;
+
+      case 'contentBlockedBatch':
+        final count = (event['count'] as num?)?.toInt() ?? 0;
+        if (count <= 0) return;
+        final rawHosts = event['hosts'];
+        _applyBlockedContent(
+          tabId: tabId.isNotEmpty ? tabId : _activeTabId,
+          count: count,
+          hosts: rawHosts is List
+              ? rawHosts.map((e) => e?.toString() ?? '').toList()
+              : const <String>[],
         );
         break;
 
       case 'contentBlocked':
         final blockedUri = event['uri'] as String? ?? '';
         final host = Uri.tryParse(blockedUri)?.host ?? blockedUri;
-        _totalTrackersBlocked += 1;
-        final targetId = tabId.isNotEmpty ? tabId : _activeTabId;
-        final idx = _tabs.indexWhere((t) => t.id == targetId);
-        if (idx >= 0) {
-          final current = _tabs[idx];
-          final domains = List<String>.from(current.blockedDomains);
-          if (host.isNotEmpty && !domains.contains(host) && domains.length < 50) {
-            domains.add(host);
-          }
-          final nextCount = current.trackersBlocked + 1;
-          _tabs[idx] = current.copyWith(
-            trackersBlocked: nextCount,
-            blockedDomains: domains,
-          );
-          if (targetId == _activeTabId) {
-            blockedCountNotifier.value = nextCount;
-          }
-          _schedulePersist();
-        }
+        _applyBlockedContent(
+          tabId: tabId.isNotEmpty ? tabId : _activeTabId,
+          count: 1,
+          hosts: host.isNotEmpty ? [host] : const <String>[],
+        );
         break;
 
       case 'elementZapped':
         final host = (event['host'] as String? ?? '').toLowerCase();
         final selector = event['selector'] as String? ?? '';
         if (host.isNotEmpty && selector.isNotEmpty) {
-          final list = List<String>.from(_zappedSelectors[host] ?? const []);
-          if (!list.contains(selector)) {
+          final existing = _zappedSelectors[host];
+          if (existing == null || !existing.contains(selector)) {
+            final list = List<String>.from(existing ?? const []);
             list.add(selector);
             _zappedSelectors[host] = list;
-            _schedulePersist();
+            _bridge.updateCoreExtensionDelta('addZappedSelector', {
+              'host': host,
+              'selector': selector,
+            });
+            _schedulePersist(extensions: true);
             showBanner('Zapped element on $host');
           }
         }
         break;
 
       case 'zapperState':
-        _zapperActive = event['active'] as bool? ?? false;
-        notifyListeners();
+        final nextZapper = event['active'] as bool? ?? false;
+        if (_zapperActive != nextZapper) {
+          _zapperActive = nextZapper;
+          _syncLayoutMode();
+          notifyListeners();
+        }
         break;
 
       case 'pageMeta':
         final url = event['url'] as String? ?? '';
         final faviconUrl = event['faviconUrl'] as String? ?? '';
         final themeColor = event['themeColor'] as String? ?? '';
-        final exactMatches = _tabs.where((t) => t.url == url).toList();
-        final target = exactMatches.isNotEmpty
-            ? exactMatches.first
-            : _findTab(_activeTabId);
+        BrowserTab? target = tabId.isNotEmpty ? _findTab(tabId) : null;
+        if (target == null && url.isNotEmpty) {
+          for (final t in _tabs) {
+            if (t.url == url) {
+              target = t;
+              break;
+            }
+          }
+        }
+        target ??= _findTab(_activeTabId);
         if (target != null && !target.isHomePage) {
           _updateTab(
             target.id,
@@ -814,14 +1526,17 @@ class BrowserController extends ChangeNotifier {
               faviconUrl: faviconUrl.isNotEmpty ? faviconUrl : t.faviconUrl,
               themeColorHex: themeColor,
             ),
+            persist: true,
           );
         }
         break;
 
       case 'readerState':
         _updateTab(
-          _activeTabId,
+          tabId.isNotEmpty ? tabId : _activeTabId,
           (t) => t.copyWith(isReaderMode: event['active'] as bool? ?? false),
+          persist: false,
+          notifyGlobal: false,
         );
         break;
 
@@ -833,21 +1548,33 @@ class BrowserController extends ChangeNotifier {
         }
         break;
 
+      case 'chromeVisibility':
+        if (!_settings.autoHideBottomBar && !_settings.compactMode) return;
+        final hidden = event['hidden'] as bool? ?? false;
+        if (_settings.compactMode) {
+          setBottomBarHidden(true);
+        } else {
+          setBottomBarHidden(hidden);
+        }
+        break;
+
       case 'scrollChanged':
         if (!_settings.autoHideBottomBar && !_settings.compactMode) return;
         final dy = (event['dy'] as num?)?.toInt() ?? 0;
         if (dy > 28 && !_bottomBarHidden) {
-          _bottomBarHidden = true;
-          notifyListeners();
+          setBottomBarHidden(true);
         } else if (dy < -18 && _bottomBarHidden && !_settings.compactMode) {
-          _bottomBarHidden = false;
-          notifyListeners();
+          setBottomBarHidden(false);
         }
         break;
 
       case 'fullScreen':
-        _isFullScreen = event['fullScreen'] as bool? ?? false;
-        notifyListeners();
+        final nextFs = event['fullScreen'] as bool? ?? false;
+        if (_isFullScreen != nextFs) {
+          _isFullScreen = nextFs;
+          _syncLayoutMode();
+          notifyListeners();
+        }
         break;
 
       case 'contextMenu':
@@ -857,7 +1584,7 @@ class BrowserController extends ChangeNotifier {
           title: event['title'] as String? ?? '',
           imageUrl: event['imageUrl'] as String? ?? '',
         );
-        notifyListeners();
+        _bumpAlertsVersion();
         break;
 
       case 'downloadStarted':
@@ -873,8 +1600,12 @@ class BrowserController extends ChangeNotifier {
           startedAt: DateTime.now().millisecondsSinceEpoch,
         );
         _downloads.insert(0, item);
+        if (_downloads.length > _kDownloadsCap) {
+          _downloads.removeRange(_kDownloadsCap, _downloads.length);
+        }
         showBanner('Downloading ${item.filename}');
-        _schedulePersist();
+        _schedulePersist(library: true);
+        _bumpDownloadsVersion();
         notifyListeners();
         break;
 
@@ -882,18 +1613,25 @@ class BrowserController extends ChangeNotifier {
         final id = event['id'] as String? ?? '';
         final idx = _downloads.indexWhere((d) => d.id == id);
         if (idx >= 0) {
-          _downloads[idx] = _downloads[idx].copyWith(
+          final prev = _downloads[idx];
+          final next = prev.copyWith(
             status: event['status'] as String?,
             progress: (event['progress'] as num?)?.toInt(),
             downloadedBytes: (event['downloadedBytes'] as num?)?.toInt(),
             totalBytes: (event['totalBytes'] as num?)?.toInt(),
             filePath: event['filePath'] as String?,
           );
-          if (_downloads[idx].status == 'completed') {
-            showBanner('Downloaded ${_downloads[idx].filename}');
+          _downloads[idx] = next;
+          final statusChanged = prev.status != next.status;
+          if (statusChanged && next.status == 'completed') {
+            showBanner('Downloaded ${next.filename}');
           }
-          _schedulePersist();
-          notifyListeners();
+          _bumpDownloadsVersion();
+          // Persist & notify global listeners ONLY on status transitions, never on 700ms progress ticks!
+          if (statusChanged) {
+            _schedulePersist(library: true);
+            notifyListeners();
+          }
         }
         break;
 
@@ -907,7 +1645,7 @@ class BrowserController extends ChangeNotifier {
                   .toList() ??
               const [],
         );
-        notifyListeners();
+        _bumpAlertsVersion();
         break;
 
       case 'extensionsChanged':
@@ -926,7 +1664,7 @@ class BrowserController extends ChangeNotifier {
                   .toList() ??
               const [],
         );
-        notifyListeners();
+        _bumpAlertsVersion();
         break;
 
       case 'externalIntentUrl':
@@ -948,22 +1686,105 @@ class BrowserController extends ChangeNotifier {
     }
   }
 
-  BrowserTab? _findTab(String tabId) {
-    final idx = _tabs.indexWhere((t) => t.id == tabId);
-    return idx >= 0 ? _tabs[idx] : null;
+  void _applyBlockedContent({
+    required String tabId,
+    required int count,
+    required List<String> hosts,
+  }) {
+    _totalTrackersBlocked += count;
+    final idx = _tabIndexById[tabId];
+    if (idx != null && idx >= 0 && idx < _tabs.length) {
+      final current = _tabs[idx];
+      List<String> domains = current.blockedDomains;
+      List<String>? cloned;
+      if (domains.length < _kBlockedDomainsCap && hosts.isNotEmpty) {
+        for (final rawHost in hosts) {
+          final host = rawHost.trim();
+          if (host.isEmpty) continue;
+          final activeList = cloned ?? domains;
+          if (activeList.length >= _kBlockedDomainsCap) break;
+          if (!activeList.contains(host)) {
+            cloned ??= List<String>.from(domains);
+            cloned.add(host);
+          }
+        }
+      }
+      final nextCount = current.trackersBlocked + count;
+      final updated = current.copyWith(
+        trackersBlocked: nextCount,
+        blockedDomains: cloned ?? domains,
+      );
+      _tabs[idx] = updated;
+      _tabsById[tabId] = updated;
+      _invalidateTabListsCache();
+      if (tabId == _activeTabId) {
+        blockedCountNotifier.value = nextCount;
+      }
+    }
+    _scheduleStatsPersist();
   }
 
-  BrowserSpace _spaceForId(String spaceId) => _spaces.firstWhere(
-        (s) => s.id == spaceId,
-        orElse: () => _spaces.first,
-      );
+  BrowserTab? _findTab(String tabId) => _tabsById[tabId];
 
-  void _updateTab(String tabId, BrowserTab Function(BrowserTab) transform) {
-    final idx = _tabs.indexWhere((t) => t.id == tabId);
-    if (idx < 0) return;
-    _tabs[idx] = transform(_tabs[idx]);
-    _schedulePersist();
-    notifyListeners();
+  BrowserSpace _spaceForId(String spaceId) =>
+      _spacesById[spaceId] ?? _spaces.first;
+
+  void _updateTab(
+    String tabId,
+    BrowserTab Function(BrowserTab) transform, {
+    bool persist = true,
+    bool notifyGlobal = true,
+  }) {
+    final idx = _tabIndexById[tabId];
+    if (idx == null || idx < 0 || idx >= _tabs.length) return;
+    final old = _tabs[idx];
+    final next = transform(old);
+    if (old.structuralEquals(next)) return;
+
+    _tabs[idx] = next;
+    _tabsById[tabId] = next;
+
+    // Maintain O(1) warm/sleeping counters incrementally
+    final wasSleeping = old.isSleeping;
+    final isSleepingNow = next.isSleeping;
+    final wasWarm = !old.isSleeping && !old.isHomePage;
+    final isWarmNow = !next.isSleeping && !next.isHomePage;
+    if (wasSleeping != isSleepingNow) {
+      _sleepingTabCount += isSleepingNow ? 1 : -1;
+    }
+    if (wasWarm != isWarmNow) {
+      _warmTabCount += isWarmNow ? 1 : -1;
+    }
+
+    final structuralChanged = old.spaceId != next.spaceId ||
+        old.isEssential != next.isEssential ||
+        old.isPinned != next.isPinned ||
+        old.sortOrder != next.sortOrder ||
+        old.folderId != next.folderId;
+    if (structuralChanged ||
+        old.url != next.url ||
+        old.title != next.title ||
+        old.customTitle != next.customTitle ||
+        old.faviconUrl != next.faviconUrl ||
+        old.isSleeping != next.isSleeping) {
+      _invalidateTabListsCache();
+    }
+
+    if (persist && !next.isPrivate) {
+      _schedulePersist(boot: true);
+    }
+
+    if (tabId == _activeTabId) {
+      _syncActiveTabChrome();
+      if (old.isHomePage != next.isHomePage || old.spaceId != next.spaceId) {
+        _syncLayoutMode();
+      }
+    }
+
+    if (notifyGlobal) {
+      _bumpTabsVersion();
+      notifyListeners();
+    }
   }
 
   void showBanner(String message) {
@@ -987,37 +1808,55 @@ class BrowserController extends ChangeNotifier {
     final nextHidden = _overlayHideCount > 0;
     if (prevHidden == nextHidden) return;
     _bridge.setViewportVisible(!nextHidden);
+    _syncLayoutMode();
     notifyListeners();
   }
 
   void setBottomBarHidden(bool hidden) {
     if (_bottomBarHidden == hidden) return;
     _bottomBarHidden = hidden;
-    notifyListeners();
+    _syncBottomBarHidden();
   }
 
   Future<void> toggleCompactMode() async {
     final next = !_settings.compactMode;
-    await updateSettings(_settings.copyWith(compactMode: next));
     _bottomBarHidden = next;
+    _syncBottomBarHidden();
+    await updateSettings(_settings.copyWith(compactMode: next));
     showBanner(next ? 'Compact Mode enabled' : 'Compact Mode off');
-    notifyListeners();
   }
 
   void toggleFindBar([bool? value]) {
-    _findBarOpen = value ?? !_findBarOpen;
+    final next = value ?? !_findBarOpen;
+    if (_findBarOpen == next) return;
+    _findBarOpen = next;
     if (!_findBarOpen) {
+      _findDebounceTimer?.cancel();
+      _lastFindQuery = '';
       _bridge.clearFind(_activeTabId);
     }
+    _syncLayoutMode();
     notifyListeners();
   }
 
   Future<void> findInPage(String query, {bool backwards = false}) async {
+    _findDebounceTimer?.cancel();
     if (query.trim().isEmpty) {
+      _lastFindQuery = '';
       await _bridge.clearFind(_activeTabId);
       return;
     }
-    await _bridge.findInPage(_activeTabId, query, backwards: backwards);
+    // Pressing Next/Prev on the same query executes immediately without debounce
+    if (query == _lastFindQuery) {
+      await _bridge.findInPage(_activeTabId, query, backwards: backwards);
+      return;
+    }
+    _lastFindQuery = query;
+    final targetTabId = _activeTabId;
+    _findDebounceTimer = Timer(const Duration(milliseconds: 150), () {
+      if (_disposed) return;
+      _bridge.findInPage(targetTabId, query, backwards: backwards);
+    });
   }
 
   // --- Zen Copy Clean URL (Tracking Parameter Stripper) ---
@@ -1045,11 +1884,16 @@ class BrowserController extends ChangeNotifier {
     for (final space in _spaces) {
       final pattern = space.routingPattern.trim();
       if (pattern.isEmpty) continue;
-      try {
-        if (RegExp(pattern, caseSensitive: false).hasMatch(url)) {
-          return space;
+      final regExp = _routingRegExpCache.putIfAbsent(pattern, () {
+        try {
+          return RegExp(pattern, caseSensitive: false);
+        } catch (_) {
+          return null;
         }
-      } catch (_) {}
+      });
+      if (regExp != null && regExp.hasMatch(url)) {
+        return space;
+      }
     }
     return null;
   }
@@ -1079,10 +1923,10 @@ class BrowserController extends ChangeNotifier {
         if (s.isLocked) _unlockedSpaceIds.add(s.id);
       }
       _scheduleSpaceRelock();
-      // Attach active tab now that space is unlocked
       if (!activeTab.isHomePage) {
         _attachTabToEngine(activeTab);
       }
+      _syncLayoutMode();
       notifyListeners();
       showBanner('Locked spaces unlocked');
       return true;
@@ -1096,6 +1940,7 @@ class BrowserController extends ChangeNotifier {
     if (isSpaceCurrentlyLocked(activeSpace)) {
       _bridge.deactivatePrimary();
     }
+    _syncLayoutMode();
     notifyListeners();
     showBanner('Locked spaces sealed');
   }
@@ -1108,15 +1953,17 @@ class BrowserController extends ChangeNotifier {
         if (isSpaceCurrentlyLocked(activeSpace)) {
           _bridge.deactivatePrimary();
         }
+        _syncLayoutMode();
         notifyListeners();
       }
     });
   }
 
   Future<void> switchSpace(String spaceId) async {
-    if (!_spaces.any((s) => s.id == spaceId)) return;
+    if (!_spacesById.containsKey(spaceId)) return;
     _activeSpaceId = spaceId;
     _bottomBarHidden = _settings.compactMode;
+    _syncBottomBarHidden();
     final space = _spaceForId(spaceId);
     final spaceTabs = tabsInSpace(spaceId);
     if (isSpaceCurrentlyLocked(space)) {
@@ -1124,20 +1971,19 @@ class BrowserController extends ChangeNotifier {
         _activeTabId = spaceTabs.first.id;
       }
       await _bridge.deactivatePrimary();
-      _schedulePersist();
+      _schedulePersist(boot: true);
+      _syncAllScopedNotifiers(bumpTabs: true);
       notifyListeners();
       return;
     }
     if (spaceTabs.isEmpty) {
       await createTab(spaceId: spaceId, activate: true);
-    } else {
-      final latest = spaceTabs.reduce(
-        (a, b) => a.lastActiveAt >= b.lastActiveAt ? a : b,
-      );
-      await activateTab(latest.id);
+      return;
     }
-    _schedulePersist();
-    notifyListeners();
+    final latest = spaceTabs.reduce(
+      (a, b) => a.lastActiveAt >= b.lastActiveAt ? a : b,
+    );
+    await activateTab(latest.id);
   }
 
   void createSpace({
@@ -1163,11 +2009,12 @@ class BrowserController extends ChangeNotifier {
       sortOrder: _spaces.length,
     );
     _spaces.add(space);
+    _rebuildSpaceIndices();
     if (isLocked) {
       _unlockedSpaceIds.add(space.id);
       _scheduleSpaceRelock();
     }
-    _schedulePersist();
+    _schedulePersist(boot: true);
     switchSpace(space.id);
   }
 
@@ -1192,24 +2039,31 @@ class BrowserController extends ChangeNotifier {
       isLocked: isLocked,
       routingPattern: routingPattern,
     );
-    _schedulePersist();
+    _rebuildSpaceIndices();
+    _schedulePersist(boot: true);
+    _syncActiveTabChrome();
+    _syncLayoutMode();
     notifyListeners();
   }
 
   Future<void> deleteSpace(String spaceId) async {
     if (_spaces.length <= 1) return;
-    final toClose =
-        _tabs.where((t) => t.spaceId == spaceId && !t.isEssential).toList();
-    if (_splitTabId != null && toClose.any((t) => t.id == _splitTabId)) {
-      await closeSplitView();
+    final toCloseIds = _tabs
+        .where((t) => t.spaceId == spaceId && !t.isEssential)
+        .map((t) => t.id)
+        .toList();
+    if (_splitTabId != null && toCloseIds.contains(_splitTabId)) {
+      _splitTabId = null;
+      await _bridge.detachSplit();
     }
-    for (final t in toClose) {
-      await _bridge.closeTab(t.id);
+    if (toCloseIds.isNotEmpty) {
+      await _bridge.closeTabs(toCloseIds);
     }
     _tabs.removeWhere((t) => t.spaceId == spaceId && !t.isEssential);
     _folders.removeWhere((f) => f.spaceId == spaceId);
     _spaces.removeWhere((s) => s.id == spaceId);
     _unlockedSpaceIds.remove(spaceId);
+    _rebuildSpaceIndices();
 
     // Reassign any Essential tabs that originated in the deleted space
     final fallbackSpaceId = _spaces.first.id;
@@ -1218,11 +2072,14 @@ class BrowserController extends ChangeNotifier {
         _tabs[i] = _tabs[i].copyWith(spaceId: fallbackSpaceId);
       }
     }
+    _rebuildTabIndices();
 
     if (_activeSpaceId == spaceId) {
       await switchSpace(fallbackSpaceId);
+      return;
     }
-    _schedulePersist();
+    _schedulePersist(boot: true);
+    _syncAllScopedNotifiers(bumpTabs: true);
     notifyListeners();
   }
 
@@ -1247,7 +2104,8 @@ class BrowserController extends ChangeNotifier {
           .length,
     );
     _folders.add(folder);
-    _schedulePersist();
+    _schedulePersist(boot: true);
+    _bumpTabsVersion();
     notifyListeners();
     return folder;
   }
@@ -1265,7 +2123,8 @@ class BrowserController extends ChangeNotifier {
       colorValue: colorValue,
       isCollapsed: isCollapsed,
     );
-    _schedulePersist();
+    _schedulePersist(boot: true);
+    _bumpTabsVersion();
     notifyListeners();
   }
 
@@ -1274,25 +2133,75 @@ class BrowserController extends ChangeNotifier {
     if (idx < 0) return;
     _folders[idx] =
         _folders[idx].copyWith(isCollapsed: !_folders[idx].isCollapsed);
-    _schedulePersist();
+    _schedulePersist(boot: true);
+    _bumpTabsVersion();
     notifyListeners();
   }
 
   Future<void> deleteFolder(String folderId, {bool closeTabs = false}) async {
     final toRemove = _collectFolderSubtree(folderId);
+    bool switchedActive = false;
     if (closeTabs) {
-      final tabIds = _tabs
-          .where((t) => t.folderId != null && toRemove.contains(t.folderId))
-          .map((t) => t.id)
-          .toList();
-      for (final id in tabIds) {
-        await closeTab(id);
+      final targetIds = <String>[];
+      final targetIdSet = <String>{};
+      for (final t in _tabs) {
+        if (t.folderId != null && toRemove.contains(t.folderId)) {
+          targetIds.add(t.id);
+          targetIdSet.add(t.id);
+          if (!t.isPrivate && !t.isHomePage) {
+            _closedTabs.insert(0, t);
+            if (_closedTabs.length > 30) _closedTabs.removeLast();
+          }
+        }
+      }
+      if (targetIds.isNotEmpty) {
+        _tabs.removeWhere((t) => targetIdSet.contains(t.id));
+        for (int i = 0; i < _tabs.length; i++) {
+          if (_tabs[i].parentTabId != null &&
+              targetIdSet.contains(_tabs[i].parentTabId)) {
+            _tabs[i] = _tabs[i].copyWith(clearParentTab: true);
+          }
+        }
+        if (_splitTabId != null && targetIdSet.contains(_splitTabId)) {
+          _splitTabId = null;
+          await _bridge.detachSplit();
+        }
+        if (targetIdSet.contains(_mediaTabId)) {
+          _isMediaPlaying = false;
+          _isMediaMuted = false;
+          _mediaTabId = '';
+          _syncMedia();
+        }
+        _rebuildTabIndices();
+        await _bridge.closeTabs(targetIds);
+
+        if (targetIdSet.contains(_activeTabId)) {
+          switchedActive = true;
+          progressNotifier.value = 0;
+          blockedCountNotifier.value = 0;
+          _zapperActive = false;
+          final remaining = tabsInSpace(_activeSpaceId);
+          if (remaining.isEmpty) {
+            await createTab(spaceId: _activeSpaceId, activate: true);
+          } else {
+            final next = remaining.reduce(
+              (a, b) => a.lastActiveAt >= b.lastActiveAt ? a : b,
+            );
+            await activateTab(next.id);
+          }
+        }
       }
     } else {
       final parentId = _folders
-          .firstWhere((f) => f.id == folderId,
-              orElse: () => const TabFolder(
-                  id: '', spaceId: '', name: '', colorValue: 0))
+          .firstWhere(
+            (f) => f.id == folderId,
+            orElse: () => const TabFolder(
+              id: '',
+              spaceId: '',
+              name: '',
+              colorValue: 0,
+            ),
+          )
           .parentFolderId;
       for (int i = 0; i < _tabs.length; i++) {
         if (_tabs[i].folderId != null && toRemove.contains(_tabs[i].folderId)) {
@@ -1301,16 +2210,21 @@ class BrowserController extends ChangeNotifier {
               : _tabs[i].copyWith(folderId: parentId);
         }
       }
+      _rebuildTabIndices();
     }
     _folders.removeWhere((f) => toRemove.contains(f.id));
-    _schedulePersist();
-    notifyListeners();
+    _schedulePersist(boot: true);
+    if (!switchedActive) {
+      _syncAllScopedNotifiers(bumpTabs: true);
+      notifyListeners();
+    }
   }
 
   Future<void> sleepFolderTabs(String folderId) async {
     final ids = _collectFolderSubtree(folderId);
-    int count = 0;
-    for (final t in _tabs) {
+    final toSleepIds = <String>[];
+    for (int i = 0; i < _tabs.length; i++) {
+      final t = _tabs[i];
       if (t.folderId != null &&
           ids.contains(t.folderId) &&
           t.id != _activeTabId &&
@@ -1319,11 +2233,17 @@ class BrowserController extends ChangeNotifier {
           !t.isEssential &&
           !t.isSleeping &&
           !t.isHomePage) {
-        await sleepTab(t.id);
-        count++;
+        _tabs[i] = t.copyWith(isSleeping: true, isLoading: false);
+        toSleepIds.add(t.id);
       }
     }
-    if (count > 0) showBanner('Unloaded $count folder tabs');
+    if (toSleepIds.isNotEmpty) {
+      _rebuildTabIndices();
+      _bumpTabsVersion();
+      notifyListeners();
+      await _bridge.sleepTabs(toSleepIds);
+      showBanner('Unloaded ${toSleepIds.length} folder tabs');
+    }
   }
 
   Set<String> _collectFolderSubtree(String rootId) {
@@ -1367,6 +2287,7 @@ class BrowserController extends ChangeNotifier {
       sortOrder: _nextSortOrderForSpace(targetSpaceId),
     );
     _tabs.add(tab);
+    _rebuildTabIndices();
     if (activate) {
       _activeSpaceId = targetSpaceId;
       _activeTabId = tab.id;
@@ -1380,8 +2301,11 @@ class BrowserController extends ChangeNotifier {
         await _attachTabToEngine(tab);
       }
     }
-    _enforceMaxWarmTabs();
-    _schedulePersist();
+    _enforceMaxWarmTabs(emitNotify: false);
+    if (!tab.isPrivate) {
+      _schedulePersist(boot: true);
+    }
+    _syncAllScopedNotifiers(bumpTabs: true);
     notifyListeners();
     return tab;
   }
@@ -1404,8 +2328,9 @@ class BrowserController extends ChangeNotifier {
   }
 
   Future<void> activateTab(String tabId) async {
-    final tab = _findTab(tabId);
-    if (tab == null) return;
+    final idx = _tabIndexById[tabId];
+    if (idx == null || idx < 0 || idx >= _tabs.length) return;
+    final tab = _tabs[idx];
 
     if (!tab.isEssential) {
       _activeSpaceId = tab.spaceId;
@@ -1415,21 +2340,25 @@ class BrowserController extends ChangeNotifier {
     _findBarOpen = false;
     _zapperActive = false;
     final now = DateTime.now().millisecondsSinceEpoch;
-    _updateTab(
-      tab.id,
-      (t) => t.copyWith(lastActiveAt: now, isSleeping: false),
-    );
 
-    final updated = activeTab;
+    final updated = tab.copyWith(lastActiveAt: now, isSleeping: false);
+    _tabs[idx] = updated;
+    _rebuildTabIndices();
+
     progressNotifier.value =
         updated.isHomePage ? 0 : (updated.isLoading ? updated.progress : 100);
     blockedCountNotifier.value = updated.trackersBlocked;
+
     if (updated.isHomePage) {
       await _bridge.deactivatePrimary();
     } else if (!isSpaceCurrentlyLocked(activeSpace)) {
       await _attachTabToEngine(updated);
     }
-    _enforceMaxWarmTabs();
+    _enforceMaxWarmTabs(emitNotify: false);
+    if (!updated.isPrivate) {
+      _schedulePersist(boot: true);
+    }
+    _syncAllScopedNotifiers(bumpTabs: true);
     notifyListeners();
   }
 
@@ -1501,25 +2430,48 @@ class BrowserController extends ChangeNotifier {
     _updateTab(tabId, (t) => t.copyWith(customTitle: customTitle.trim()));
   }
 
-  /// Zen "Sweep": closes all unpinned, non-essential, non-active tabs in active space.
+  /// Zen "Sweep": closes all unpinned, non-essential, non-active tabs in active space in 1 batch!
   Future<int> sweepUnpinnedTabs() async {
-    final targets = activeSpaceTabs
-        .where((t) =>
-            !t.isPinned &&
-            !t.isEssential &&
-            t.id != _activeTabId &&
-            t.id != _splitTabId)
-        .map((t) => t.id)
-        .toList();
-    for (final id in targets) {
-      await closeTab(id);
+    final targetIds = <String>[];
+    final targetSet = <String>{};
+    for (final t in activeSpaceTabs) {
+      if (!t.isPinned &&
+          !t.isEssential &&
+          t.id != _activeTabId &&
+          t.id != _splitTabId) {
+        targetIds.add(t.id);
+        targetSet.add(t.id);
+        if (!t.isPrivate && !t.isHomePage) {
+          _closedTabs.insert(0, t);
+          if (_closedTabs.length > 30) _closedTabs.removeLast();
+        }
+      }
     }
-    if (targets.isNotEmpty) {
-      showBanner('Swept ${targets.length} unpinned tabs');
-    } else {
+    if (targetIds.isEmpty) {
       showBanner('Workspace is already tidy');
+      return 0;
     }
-    return targets.length;
+
+    _tabs.removeWhere((t) => targetSet.contains(t.id));
+    for (int i = 0; i < _tabs.length; i++) {
+      if (_tabs[i].parentTabId != null &&
+          targetSet.contains(_tabs[i].parentTabId)) {
+        _tabs[i] = _tabs[i].copyWith(clearParentTab: true);
+      }
+    }
+    if (targetSet.contains(_mediaTabId)) {
+      _isMediaPlaying = false;
+      _isMediaMuted = false;
+      _mediaTabId = '';
+      _syncMedia();
+    }
+    _rebuildTabIndices();
+    await _bridge.closeTabs(targetIds);
+    _schedulePersist(boot: true);
+    _syncAllScopedNotifiers(bumpTabs: true);
+    notifyListeners();
+    showBanner('Swept ${targetIds.length} unpinned tabs');
+    return targetIds.length;
   }
 
   Future<void> closeTab(String tabId) async {
@@ -1533,18 +2485,22 @@ class BrowserController extends ChangeNotifier {
         _tabs[i] = _tabs[i].copyWith(clearParentTab: true);
       }
     }
+    _rebuildTabIndices();
+
     if (!tab.isPrivate && !tab.isHomePage) {
       _closedTabs.insert(0, tab);
       if (_closedTabs.length > 30) _closedTabs.removeLast();
     }
 
     if (_splitTabId == tabId) {
-      await closeSplitView();
+      _splitTabId = null;
+      await _bridge.detachSplit();
     }
     if (_mediaTabId == tabId) {
       _isMediaPlaying = false;
       _isMediaMuted = false;
       _mediaTabId = '';
+      _syncMedia();
     }
 
     await _bridge.closeTab(tabId);
@@ -1557,21 +2513,25 @@ class BrowserController extends ChangeNotifier {
       final remaining = tabsInSpace(fallbackSpaceId);
       if (remaining.isEmpty) {
         await createTab(spaceId: fallbackSpaceId, activate: true);
+        return;
       } else {
         final next = remaining.reduce(
           (a, b) => a.lastActiveAt >= b.lastActiveAt ? a : b,
         );
         await activateTab(next.id);
+        return;
       }
     }
-    _schedulePersist();
+    if (!tab.isPrivate) {
+      _schedulePersist(boot: true);
+    }
+    _syncAllScopedNotifiers(bumpTabs: true);
     notifyListeners();
   }
 
   Future<void> reopenClosedTab(BrowserTab tab) async {
     _closedTabs.removeWhere((t) => t.id == tab.id);
-    notifyListeners();
-    final spaceExists = _spaces.any((s) => s.id == tab.spaceId);
+    final spaceExists = _spacesById.containsKey(tab.spaceId);
     await createTab(
       spaceId: spaceExists ? tab.spaceId : _activeSpaceId,
       folderId:
@@ -1614,72 +2574,77 @@ class BrowserController extends ChangeNotifier {
   }
 
   Future<void> moveTabToSpace(String tabId, String targetSpaceId) async {
-    if (!_spaces.any((s) => s.id == targetSpaceId)) return;
-    final tab = _findTab(tabId);
-    if (tab == null) return;
+    if (!_spacesById.containsKey(targetSpaceId)) return;
+    final idx = _tabIndexById[tabId];
+    if (idx == null || idx < 0 || idx >= _tabs.length) return;
+    final tab = _tabs[idx];
     if (tab.spaceId == targetSpaceId && !tab.isEssential) return;
     final targetSpace = _spaceForId(targetSpaceId);
 
     if (_splitTabId == tabId) {
-      await closeSplitView();
+      _splitTabId = null;
+      await _bridge.detachSplit();
     }
 
     // Close session so Gecko re-opens it inside the target Space's Container!
     await _bridge.closeTab(tabId);
 
-    _updateTab(
-      tabId,
-      (t) => t.copyWith(
-        spaceId: targetSpaceId,
-        clearFolder: true,
-        isEssential: false,
-        isPrivate: targetSpace.isPrivate,
-        sortOrder: _nextSortOrderForSpace(targetSpaceId),
-      ),
+    final updated = tab.copyWith(
+      spaceId: targetSpaceId,
+      clearFolder: true,
+      isEssential: false,
+      isPrivate: targetSpace.isPrivate,
+      sortOrder: _nextSortOrderForSpace(targetSpaceId),
     );
+    _tabs[idx] = updated;
+    _rebuildTabIndices();
 
     if (_activeTabId == tabId) {
       _activeSpaceId = targetSpaceId;
-      if (!activeTab.isHomePage && !isSpaceCurrentlyLocked(targetSpace)) {
-        await _attachTabToEngine(activeTab);
+      if (!updated.isHomePage && !isSpaceCurrentlyLocked(targetSpace)) {
+        await _attachTabToEngine(updated);
       } else {
         await _bridge.deactivatePrimary();
       }
     } else if (tabsInSpace(_activeSpaceId).isEmpty) {
       await createTab(spaceId: _activeSpaceId, activate: true);
+      return;
     }
+    _schedulePersist(boot: true);
+    _syncAllScopedNotifiers(bumpTabs: true);
     notifyListeners();
   }
 
-  /// Robust ID-based tab repositioning across Essentials, Pinned, Folders, and Ungrouped tabs!
-  /// Automatically aligns section/folder membership with the target tab and re-indexes sortOrder.
+  /// Robust O(N) ID-based tab repositioning across Essentials, Pinned, Folders, and Ungrouped tabs.
   void reorderTabById(String draggedTabId, String targetTabId) {
     if (draggedTabId == targetTabId) return;
     final dragged = _findTab(draggedTabId);
     final target = _findTab(targetTabId);
     if (dragged == null || target == null) return;
 
-    // 1. Essentials reordering
+    // 1. Essentials reordering (O(N))
     if (dragged.isEssential && target.isEssential) {
-      final list = essentialTabs;
+      final list = List<BrowserTab>.of(essentialTabs);
       final oldIdx = list.indexWhere((t) => t.id == draggedTabId);
       final newIdx = list.indexWhere((t) => t.id == targetTabId);
       if (oldIdx < 0 || newIdx < 0) return;
       final moved = list.removeAt(oldIdx);
       list.insert(newIdx, moved);
       for (int i = 0; i < list.length; i++) {
-        final idx = _tabs.indexWhere((t) => t.id == list[i].id);
-        if (idx >= 0) _tabs[idx] = _tabs[idx].copyWith(sortOrder: i);
+        final idx = _tabIndexById[list[i].id];
+        if (idx != null) _tabs[idx] = _tabs[idx].copyWith(sortOrder: i);
       }
-      _schedulePersist();
+      _rebuildTabIndices();
+      _schedulePersist(boot: true);
+      _bumpTabsVersion();
       notifyListeners();
       return;
     }
 
-    // 2. Same-space reordering (aligning pinned / folder membership with target)
+    // 2. Same-space reordering (O(N))
     final spaceId = target.spaceId;
-    final dIdx = _tabs.indexWhere((t) => t.id == draggedTabId);
-    if (dIdx < 0) return;
+    final dIdx = _tabIndexById[draggedTabId];
+    if (dIdx == null) return;
 
     _tabs[dIdx] = _tabs[dIdx].copyWith(
       spaceId: spaceId,
@@ -1711,24 +2676,25 @@ class BrowserController extends ChangeNotifier {
     sectionList.insert(newIdx, moved);
 
     for (int i = 0; i < sectionList.length; i++) {
-      final idx = _tabs.indexWhere((t) => t.id == sectionList[i].id);
-      if (idx >= 0) {
+      final idx = _tabIndexById[sectionList[i].id];
+      if (idx != null) {
         _tabs[idx] = _tabs[idx].copyWith(sortOrder: i);
       }
     }
-    _schedulePersist();
+    _rebuildTabIndices();
+    _schedulePersist(boot: true);
+    _bumpTabsVersion();
     notifyListeners();
   }
 
-  /// Reorders tabs in a space by index (used by ReorderableListView.builder).
-  /// `newIndex` is the post-removal destination index (Flutter 3.50 `onReorderItem` semantics).
+  /// O(N) index-based tab reorder in a space (used by ReorderableListView.builder).
   void reorderTabsInSpace(
     String spaceId,
     int oldIndex,
     int newIndex, {
     bool isLegacyPreRemovalIndex = false,
   }) {
-    final list = tabsInSpace(spaceId);
+    final list = List<BrowserTab>.of(tabsInSpace(spaceId));
     if (oldIndex < 0 || oldIndex >= list.length) return;
     int targetIdx = isLegacyPreRemovalIndex && newIndex > oldIndex
         ? newIndex - 1
@@ -1753,12 +2719,14 @@ class BrowserController extends ChangeNotifier {
 
     list.insert(targetIdx, alignedMoved);
     for (int i = 0; i < list.length; i++) {
-      final idx = _tabs.indexWhere((t) => t.id == list[i].id);
-      if (idx >= 0) {
+      final idx = _tabIndexById[list[i].id];
+      if (idx != null) {
         _tabs[idx] = list[i].copyWith(sortOrder: i);
       }
     }
-    _schedulePersist();
+    _rebuildTabIndices();
+    _schedulePersist(boot: true);
+    _bumpTabsVersion();
     notifyListeners();
   }
 
@@ -1766,16 +2734,16 @@ class BrowserController extends ChangeNotifier {
 
   Future<void> openSplitViewWithTab(String otherTabId) async {
     if (otherTabId == _activeTabId) return;
-    final other = _findTab(otherTabId);
-    if (other == null) return;
+    final idx = _tabIndexById[otherTabId];
+    if (idx == null) return;
+    final other = _tabs[idx];
     _splitTabId = other.id;
-    _updateTab(
-      other.id,
-      (t) => t.copyWith(
-        isSleeping: false,
-        lastActiveAt: DateTime.now().millisecondsSinceEpoch,
-      ),
+    _tabs[idx] = other.copyWith(
+      isSleeping: false,
+      lastActiveAt: DateTime.now().millisecondsSinceEpoch,
     );
+    _rebuildTabIndices();
+
     final space = _spaceForId(other.spaceId);
     if (!other.isHomePage) {
       await _bridge.attachSplitTab(
@@ -1787,6 +2755,8 @@ class BrowserController extends ChangeNotifier {
       );
     }
     showBanner('Split View active');
+    _syncLayoutMode();
+    _bumpTabsVersion();
     notifyListeners();
   }
 
@@ -1824,23 +2794,30 @@ class BrowserController extends ChangeNotifier {
       await _bridge.detachSplit();
       _splitTabId = first;
     }
+    _syncAllScopedNotifiers(bumpTabs: true);
     notifyListeners();
   }
 
   void toggleSplitOrientation() {
     _splitSideBySide = !_splitSideBySide;
+    _syncLayoutMode();
     notifyListeners();
   }
 
-  void setSplitRatio(double ratio) {
-    _splitRatio = ratio.clamp(0.25, 0.75);
-    notifyListeners();
+  void updateSplitRatio(double ratio, {bool persist = true}) {
+    final clamped = ratio.clamp(0.25, 0.75);
+    if (_splitRatio == clamped) return;
+    _splitRatio = clamped;
+    splitRatioNotifier.value = clamped;
   }
+
+  void setSplitRatio(double ratio) => updateSplitRatio(ratio, persist: false);
 
   Future<void> closeSplitView() async {
     if (_splitTabId == null) return;
     _splitTabId = null;
     await _bridge.detachSplit();
+    _syncLayoutMode();
     notifyListeners();
   }
 
@@ -1851,7 +2828,8 @@ class BrowserController extends ChangeNotifier {
     _glanceUrl = url;
     _glanceTitle = title.isNotEmpty ? title : hostOf(url);
     _glanceLoading = true;
-    notifyListeners();
+    _glanceProgress = 10;
+    _syncGlance();
     await _bridge.openGlance(
       url: url,
       isPrivate: activeSpace.isPrivate,
@@ -1866,6 +2844,7 @@ class BrowserController extends ChangeNotifier {
     _glanceUrl = null;
     _glanceTitle = '';
     _glanceLoading = false;
+    _glanceProgress = 0;
 
     final now = DateTime.now().millisecondsSinceEpoch;
     final tab = BrowserTab(
@@ -1881,8 +2860,12 @@ class BrowserController extends ChangeNotifier {
     );
     _tabs.add(tab);
     _activeTabId = tab.id;
+    _rebuildTabIndices();
     await _bridge.promoteGlance(tab.id);
-    _schedulePersist();
+    if (!tab.isPrivate) {
+      _schedulePersist(boot: true);
+    }
+    _syncAllScopedNotifiers(bumpTabs: true);
     notifyListeners();
   }
 
@@ -1891,8 +2874,9 @@ class BrowserController extends ChangeNotifier {
     _glanceUrl = null;
     _glanceTitle = '';
     _glanceLoading = false;
+    _glanceProgress = 0;
+    _syncGlance();
     await _bridge.closeGlance();
-    notifyListeners();
   }
 
   // --- Zen Tab Unloader / RAM Hibernation ---
@@ -1906,37 +2890,48 @@ class BrowserController extends ChangeNotifier {
         tab.isSleeping) {
       return;
     }
-    // Mark sleeping synchronously BEFORE awaiting bridge so rapid _enforceMaxWarmTabs calls never over-sleep
-    _updateTab(tabId, (t) => t.copyWith(isSleeping: true, isLoading: false));
+    // Mark sleeping synchronously BEFORE awaiting bridge (persist: false — transient!)
+    _updateTab(
+      tabId,
+      (t) => t.copyWith(isSleeping: true, isLoading: false),
+      persist: false,
+    );
     await _bridge.sleepTab(tabId);
   }
 
   Future<int> sleepInactiveTabs() async {
-    int count = 0;
-    for (final t in List<BrowserTab>.from(_tabs)) {
+    final toSleepIds = <String>[];
+    for (int i = 0; i < _tabs.length; i++) {
+      final t = _tabs[i];
       if (t.id != _activeTabId &&
           t.id != _splitTabId &&
           !t.isPinned &&
           !t.isEssential &&
           !t.isSleeping &&
           !t.isHomePage) {
-        await sleepTab(t.id);
-        count++;
+        _tabs[i] = t.copyWith(isSleeping: true, isLoading: false);
+        toSleepIds.add(t.id);
       }
     }
-    if (count > 0) {
-      showBanner('Unloaded $count tabs to save RAM');
+    if (toSleepIds.isNotEmpty) {
+      _rebuildTabIndices();
+      _bumpTabsVersion();
+      notifyListeners();
+      await _bridge.sleepTabs(toSleepIds);
+      showBanner('Unloaded ${toSleepIds.length} tabs to save RAM');
     } else {
       showBanner('Memory already optimized');
     }
-    return count;
+    return toSleepIds.length;
   }
 
   void _runAutoSleepSweep() {
     if (_settings.autoSleepMinutes <= 0) return;
     final cutoff = DateTime.now().millisecondsSinceEpoch -
         (_settings.autoSleepMinutes * 60 * 1000);
-    for (final t in List<BrowserTab>.from(_tabs)) {
+    final toSleepIds = <String>[];
+    for (int i = 0; i < _tabs.length; i++) {
+      final t = _tabs[i];
       if (t.id != _activeTabId &&
           t.id != _splitTabId &&
           !t.isPinned &&
@@ -1944,15 +2939,22 @@ class BrowserController extends ChangeNotifier {
           !t.isSleeping &&
           !t.isHomePage &&
           t.lastActiveAt < cutoff) {
-        sleepTab(t.id);
+        _tabs[i] = t.copyWith(isSleeping: true, isLoading: false);
+        toSleepIds.add(t.id);
       }
+    }
+    if (toSleepIds.isNotEmpty) {
+      _rebuildTabIndices();
+      _bridge.sleepTabs(toSleepIds);
+      _bumpTabsVersion();
+      notifyListeners();
     }
     _enforceMaxWarmTabs();
   }
 
-  void _enforceMaxWarmTabs() {
+  void _enforceMaxWarmTabs({bool emitNotify = true}) {
     final cap = _settings.maxWarmTabs;
-    if (cap <= 0) return;
+    if (cap <= 0 || _warmTabCount <= cap) return;
     final candidates = _tabs
         .where((t) =>
             t.id != _activeTabId &&
@@ -1964,11 +2966,24 @@ class BrowserController extends ChangeNotifier {
         .toList()
       ..sort((a, b) => a.lastActiveAt.compareTo(b.lastActiveAt));
 
-    int excess = warmTabCount - cap;
+    int excess = _warmTabCount - cap;
+    final toSleepIds = <String>[];
     for (final t in candidates) {
       if (excess <= 0) break;
-      sleepTab(t.id);
-      excess--;
+      final idx = _tabIndexById[t.id];
+      if (idx != null) {
+        _tabs[idx] = _tabs[idx].copyWith(isSleeping: true, isLoading: false);
+        toSleepIds.add(t.id);
+        excess--;
+      }
+    }
+    if (toSleepIds.isNotEmpty) {
+      _rebuildTabIndices();
+      _bridge.sleepTabs(toSleepIds);
+      if (emitNotify) {
+        _bumpTabsVersion();
+        notifyListeners();
+      }
     }
   }
 
@@ -1988,12 +3003,10 @@ class BrowserController extends ChangeNotifier {
       return true;
     }
     if (!trimmed.contains(' ')) {
-      if (lower.startsWith('localhost') ||
-          RegExp(r'^\d{1,3}(\.\d{1,3}){3}(:\d+)?(/.*)?$').hasMatch(trimmed)) {
+      if (lower.startsWith('localhost') || _ipv4RegExp.hasMatch(trimmed)) {
         return true;
       }
-      if (RegExp(r'^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+([/:?#].*)?$')
-          .hasMatch(trimmed)) {
+      if (_domainRegExp.hasMatch(trimmed)) {
         return true;
       }
     }
@@ -2014,14 +3027,11 @@ class BrowserController extends ChangeNotifier {
       return trimmed;
     }
 
-    final hasSpaces = trimmed.contains(' ');
-    if (!hasSpaces) {
-      if (lower.startsWith('localhost') ||
-          RegExp(r'^\d{1,3}(\.\d{1,3}){3}(:\d+)?(/.*)?$').hasMatch(trimmed)) {
+    if (!trimmed.contains(' ')) {
+      if (lower.startsWith('localhost') || _ipv4RegExp.hasMatch(trimmed)) {
         return 'http://$trimmed';
       }
-      if (RegExp(r'^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+([/:?#].*)?$')
-          .hasMatch(trimmed)) {
+      if (_domainRegExp.hasMatch(trimmed)) {
         return 'https://$trimmed';
       }
     }
@@ -2034,7 +3044,6 @@ class BrowserController extends ChangeNotifier {
 
     // Zen Slash Commands in Floating URL Bar
     if (q.startsWith('/')) {
-      // Direct Quick Lookup: `/glance <url or query>` opens floating Glance mini-window
       if (q.startsWith('/glance ') && query.trim().length > 8) {
         final target = query.trim().substring(8).trim();
         final resolvedGlance = resolveInputToUrl(target);
@@ -2061,8 +3070,11 @@ class BrowserController extends ChangeNotifier {
         ('dark', '/dark', 'Toggle Force Dark on current site'),
         ('lock', '/lock', 'Lock all protected spaces now'),
       ];
+      final needle = q.length > 1 ? q.substring(1) : '';
       for (final (id, cmd, desc) in commands) {
-        if (q == '/' || cmd.contains(q) || desc.toLowerCase().contains(q.substring(1))) {
+        if (q == '/' ||
+            cmd.contains(q) ||
+            desc.toLowerCase().contains(needle)) {
           results.add(OmniboxSuggestion(
             type: 'command',
             title: cmd,
@@ -2075,8 +3087,11 @@ class BrowserController extends ChangeNotifier {
       return results;
     }
 
+    final seenUrls = <String>{};
+
     if (q.isEmpty) {
       for (final b in _bookmarks.take(4)) {
+        seenUrls.add(b.url);
         results.add(OmniboxSuggestion(
           type: 'bookmark',
           title: b.title,
@@ -2085,7 +3100,7 @@ class BrowserController extends ChangeNotifier {
         ));
       }
       for (final h in _history.take(5)) {
-        if (!results.any((r) => r.url == h.url)) {
+        if (seenUrls.add(h.url)) {
           results.add(OmniboxSuggestion(
             type: 'history',
             title: h.title,
@@ -2099,6 +3114,7 @@ class BrowserController extends ChangeNotifier {
 
     final resolved = resolveInputToUrl(query);
     final isUrl = _isLikelyUrl(query);
+    seenUrls.add(resolved);
     results.add(OmniboxSuggestion(
       type: isUrl ? 'url' : 'search',
       title: isUrl ? resolved : 'Search "${query.trim()}"',
@@ -2110,8 +3126,8 @@ class BrowserController extends ChangeNotifier {
 
     for (final t in _tabs) {
       if (!t.isHomePage &&
-          (t.displayTitle.toLowerCase().contains(q) ||
-              t.url.toLowerCase().contains(q))) {
+          (t.lowerDisplayTitle.contains(q) || t.lowerUrl.contains(q))) {
+        seenUrls.add(t.url);
         results.add(OmniboxSuggestion(
           type: 'tab',
           title: t.displayTitle,
@@ -2124,9 +3140,8 @@ class BrowserController extends ChangeNotifier {
     }
 
     for (final b in _bookmarks) {
-      if (b.title.toLowerCase().contains(q) ||
-          b.url.toLowerCase().contains(q)) {
-        if (!results.any((r) => r.url == b.url)) {
+      if (b.lowerTitle.contains(q) || b.lowerUrl.contains(q)) {
+        if (seenUrls.add(b.url)) {
           results.add(OmniboxSuggestion(
             type: 'bookmark',
             title: b.title,
@@ -2138,16 +3153,17 @@ class BrowserController extends ChangeNotifier {
       if (results.length >= 8) break;
     }
 
-    // Frequency-weighted history ranking (Zen release log improvement!)
-    final matchingHistory = _history
-        .where((h) =>
-            h.title.toLowerCase().contains(q) ||
-            h.url.toLowerCase().contains(q))
-        .toList()
-      ..sort((a, b) => b.visitCount.compareTo(a.visitCount));
+    // Frequency-weighted history ranking with memoized lowercase keys + O(1) Set dedup
+    final matchingHistory = <HistoryEntry>[];
+    for (final h in _history) {
+      if (h.lowerTitle.contains(q) || h.lowerUrl.contains(q)) {
+        matchingHistory.add(h);
+      }
+    }
+    matchingHistory.sort((a, b) => b.visitCount.compareTo(a.visitCount));
 
     for (final h in matchingHistory) {
-      if (!results.any((r) => r.url == h.url)) {
+      if (seenUrls.add(h.url)) {
         results.add(OmniboxSuggestion(
           type: 'history',
           title: h.title,
@@ -2177,7 +3193,7 @@ class BrowserController extends ChangeNotifier {
     }
 
     final tab = activeTab;
-    _bottomBarHidden = _settings.compactMode;
+    setBottomBarHidden(_settings.compactMode);
 
     if (url == kHomeUrl) {
       progressNotifier.value = 0;
@@ -2194,7 +3210,9 @@ class BrowserController extends ChangeNotifier {
           trackersBlocked: 0,
           blockedDomains: const [],
         ),
+        persist: true,
       );
+      _syncLayoutMode();
       await _bridge.deactivatePrimary();
       return;
     }
@@ -2216,7 +3234,9 @@ class BrowserController extends ChangeNotifier {
         blockedDomains: const [],
         lastActiveAt: DateTime.now().millisecondsSinceEpoch,
       ),
+      persist: true,
     );
+    _syncLayoutMode();
 
     if (wasHome) {
       final space = _spaceForId(tab.spaceId);
@@ -2256,6 +3276,7 @@ class BrowserController extends ChangeNotifier {
         ? '${_youtubeSpeed.toInt()}x'
         : '${_youtubeSpeed}x';
     showBanner('Playback speed $label');
+    _syncActiveTabChrome();
     notifyListeners();
   }
 
@@ -2263,6 +3284,7 @@ class BrowserController extends ChangeNotifier {
     _youtubeLoop = !_youtubeLoop;
     await _bridge.youtubeCmd('setLoop', value: _youtubeLoop);
     showBanner(_youtubeLoop ? 'Video loop ON' : 'Video loop OFF');
+    _syncActiveTabChrome();
     notifyListeners();
   }
 
@@ -2270,22 +3292,18 @@ class BrowserController extends ChangeNotifier {
   Future<void> mediaControl(String command) async {
     if (command == 'toggleMute') {
       _isMediaMuted = !_isMediaMuted;
-      notifyListeners();
     } else if (command == 'pause') {
       _isMediaPlaying = false;
-      notifyListeners();
     } else if (command == 'play') {
       _isMediaPlaying = true;
-      notifyListeners();
     } else if (command == 'togglePlayPause') {
       _isMediaPlaying = !_isMediaPlaying;
-      notifyListeners();
     } else if (command == 'stop') {
       _isMediaPlaying = false;
       _isMediaMuted = false;
       _mediaTabId = '';
-      notifyListeners();
     }
+    _syncMedia();
     await _bridge.mediaControl(command);
   }
 
@@ -2302,7 +3320,8 @@ class BrowserController extends ChangeNotifier {
     );
     if (res['ok'] == true) {
       final filename = res['filename'] as String? ?? 'page.pdf';
-      final filePath = res['filePath'] as String? ?? '';
+      final filePath =
+          (res['filePath'] as String?) ?? (res['uri'] as String?) ?? '';
       final bytes = (res['bytes'] as num?)?.toInt() ?? 0;
       _downloads.insert(
         0,
@@ -2319,7 +3338,11 @@ class BrowserController extends ChangeNotifier {
           startedAt: DateTime.now().millisecondsSinceEpoch,
         ),
       );
-      _schedulePersist();
+      if (_downloads.length > _kDownloadsCap) {
+        _downloads.removeRange(_kDownloadsCap, _downloads.length);
+      }
+      _schedulePersist(library: true);
+      _bumpDownloadsVersion();
       notifyListeners();
       showBanner('Saved PDF: $filename');
       return true;
@@ -2448,32 +3471,39 @@ class BrowserController extends ChangeNotifier {
 
   Future<void> clearZappedForHost(String host) async {
     _zappedSelectors.remove(host);
-    await _syncCoreExtensionConfig();
-    _schedulePersist();
+    await _bridge.updateCoreExtensionDelta('clearZappedHost', {'host': host});
+    _schedulePersist(extensions: true);
     notifyListeners();
     showBanner('Restored hidden elements on $host');
   }
 
-  // --- Built-in uBlock-Class Ad Blocker Controls ---
+  // --- Built-in uBlock-Class Ad Blocker Controls (Delta IPC) ---
 
   Future<void> toggleAdBlockerForSite(String url) async {
     final h = hostOf(url);
     if (h.isEmpty) return;
     if (!_settings.adBlockEnabled) {
       _allowlistedHosts.remove(h);
+      _allowlistedHostSet.remove(h);
+      _schedulePersist(extensions: true);
       await updateSettings(_settings.copyWith(adBlockEnabled: true));
       showBanner('Shield ON for $h');
       return;
     }
-    if (_allowlistedHosts.contains(h)) {
+    if (_allowlistedHostSet.contains(h)) {
       _allowlistedHosts.remove(h);
+      _allowlistedHostSet.remove(h);
       showBanner('Shield ON for $h');
     } else {
       _allowlistedHosts.add(h);
+      _allowlistedHostSet.add(h);
       showBanner('Shield paused for $h');
     }
-    await _syncCoreExtensionConfig();
-    _schedulePersist();
+    await _bridge.updateCoreExtensionDelta('setAllowlistedHosts', {
+      'allowlistedHosts': List<String>.from(_allowlistedHosts),
+    });
+    _schedulePersist(extensions: true);
+    _syncActiveTabChrome();
     notifyListeners();
   }
 
@@ -2481,25 +3511,33 @@ class BrowserController extends ChangeNotifier {
     final clean = rule.trim();
     if (clean.isEmpty || _customFilterRules.contains(clean)) return;
     _customFilterRules.insert(0, clean);
-    await _syncCoreExtensionConfig();
-    _schedulePersist();
+    await _bridge.updateCoreExtensionDelta('setFilterRules', {
+      'customFilterRules': List<String>.from(_customFilterRules),
+    });
+    _schedulePersist(extensions: true);
     notifyListeners();
   }
 
   Future<void> removeCustomFilterRule(String rule) async {
     _customFilterRules.remove(rule);
-    await _syncCoreExtensionConfig();
-    _schedulePersist();
+    await _bridge.updateCoreExtensionDelta('setFilterRules', {
+      'customFilterRules': List<String>.from(_customFilterRules),
+    });
+    _schedulePersist(extensions: true);
     notifyListeners();
   }
 
-  // --- Zen Boosts (Per-Site Customization) ---
+  // --- Zen Boosts (Per-Site Customization, Delta IPC) ---
 
   Future<void> saveBoostForHost(String host, SiteBoost boost) async {
     if (host.isEmpty) return;
     _boosts[host] = boost;
-    await _syncCoreExtensionConfig();
-    _schedulePersist();
+    await _bridge.updateCoreExtensionDelta('setSiteBoost', {
+      'host': host,
+      'boost': boost.toJson(),
+    });
+    _schedulePersist(extensions: true);
+    _syncActiveTabChrome();
     notifyListeners();
   }
 
@@ -2513,8 +3551,12 @@ class BrowserController extends ChangeNotifier {
     }
     final next = !isForceDarkForUrl(activeTab.url);
     _forceDarkSites[host] = next;
-    await _syncCoreExtensionConfig();
-    _schedulePersist();
+    await _bridge.updateCoreExtensionDelta('setForceDarkSite', {
+      'host': host,
+      'enabled': next,
+    });
+    _schedulePersist(extensions: true);
+    _syncActiveTabChrome();
     notifyListeners();
     showBanner(next ? 'Force Dark ON for $host' : 'Force Dark OFF for $host');
   }
@@ -2526,6 +3568,7 @@ class BrowserController extends ChangeNotifier {
     if (tab.isHomePage) return;
     if (isBookmarked(tab.url)) {
       _bookmarks.removeWhere((b) => b.url == tab.url);
+      _bookmarkedUrls.remove(tab.url);
       showBanner('Removed from Bookmarks');
     } else {
       _bookmarks.insert(
@@ -2538,15 +3581,17 @@ class BrowserController extends ChangeNotifier {
           createdAt: DateTime.now().millisecondsSinceEpoch,
         ),
       );
+      _bookmarkedUrls.add(tab.url);
       showBanner('Bookmarked "${tab.displayTitle}"');
     }
-    _schedulePersist();
+    _schedulePersist(library: true);
     notifyListeners();
   }
 
   void removeBookmark(String id) {
     _bookmarks.removeWhere((b) => b.id == id);
-    _schedulePersist();
+    _rebuildBookmarkIndex();
+    _schedulePersist(library: true);
     notifyListeners();
   }
 
@@ -2566,13 +3611,13 @@ class BrowserController extends ChangeNotifier {
       colorValue: colorValue,
       iconText: glyph,
     ));
-    _schedulePersist();
+    _schedulePersist(boot: true);
     notifyListeners();
   }
 
   void removeSpeedDial(String id) {
     _speedDials.removeWhere((s) => s.id == id);
-    _schedulePersist();
+    _schedulePersist(boot: true);
     notifyListeners();
   }
 
@@ -2605,20 +3650,22 @@ class BrowserController extends ChangeNotifier {
           visitedAt: now,
         ),
       );
-      if (_history.length > 500) _history.removeLast();
+      if (_history.length > _kHistoryCap) {
+        _history.removeRange(_kHistoryCap, _history.length);
+      }
     }
-    _schedulePersist();
+    _schedulePersist(history: true);
   }
 
   void removeHistoryEntry(String id) {
     _history.removeWhere((h) => h.id == id);
-    _schedulePersist();
+    _schedulePersist(history: true);
     notifyListeners();
   }
 
   void clearHistory() {
     _history.clear();
-    _schedulePersist();
+    _schedulePersist(history: true);
     notifyListeners();
   }
 
@@ -2638,17 +3685,19 @@ class BrowserController extends ChangeNotifier {
 
   void removeDownload(String id) {
     _downloads.removeWhere((d) => d.id == id);
-    _schedulePersist();
+    _schedulePersist(library: true);
+    _bumpDownloadsVersion();
     notifyListeners();
   }
 
   void clearDownloads() {
     _downloads.clear();
-    _schedulePersist();
+    _schedulePersist(library: true);
+    _bumpDownloadsVersion();
     notifyListeners();
   }
 
-  // --- Userscripts & Custom CSS ---
+  // --- Userscripts & Custom CSS (Delta IPC) ---
 
   Future<void> addOrUpdateUserscript(UserscriptRule rule) async {
     final idx = _userscripts.indexWhere((u) => u.id == rule.id);
@@ -2657,8 +3706,10 @@ class BrowserController extends ChangeNotifier {
     } else {
       _userscripts.insert(0, rule);
     }
-    await _syncCoreExtensionConfig();
-    _schedulePersist();
+    await _bridge.updateCoreExtensionDelta('setUserscripts', {
+      'userscripts': _userscripts.map((u) => u.toJson()).toList(),
+    });
+    _schedulePersist(extensions: true);
     notifyListeners();
   }
 
@@ -2667,15 +3718,19 @@ class BrowserController extends ChangeNotifier {
     if (idx < 0) return;
     _userscripts[idx] =
         _userscripts[idx].copyWith(enabled: !_userscripts[idx].enabled);
-    await _syncCoreExtensionConfig();
-    _schedulePersist();
+    await _bridge.updateCoreExtensionDelta('setUserscripts', {
+      'userscripts': _userscripts.map((u) => u.toJson()).toList(),
+    });
+    _schedulePersist(extensions: true);
     notifyListeners();
   }
 
   Future<void> deleteUserscript(String id) async {
     _userscripts.removeWhere((u) => u.id == id);
-    await _syncCoreExtensionConfig();
-    _schedulePersist();
+    await _bridge.updateCoreExtensionDelta('setUserscripts', {
+      'userscripts': _userscripts.map((u) => u.toJson()).toList(),
+    });
+    _schedulePersist(extensions: true);
     notifyListeners();
   }
 
@@ -2731,7 +3786,7 @@ class BrowserController extends ChangeNotifier {
     final p = _pendingExtensionInstall;
     if (p == null) return;
     _pendingExtensionInstall = null;
-    notifyListeners();
+    _bumpAlertsVersion();
     await _bridge.respondInstallPrompt(p.requestId, allow);
   }
 
@@ -2743,7 +3798,7 @@ class BrowserController extends ChangeNotifier {
     final p = _pendingJsPrompt;
     if (p == null) return;
     _pendingJsPrompt = null;
-    notifyListeners();
+    _bumpAlertsVersion();
     await _bridge.respondJsPrompt(
       promptId: p.promptId,
       confirmed: confirmed,
@@ -2753,27 +3808,32 @@ class BrowserController extends ChangeNotifier {
   }
 
   void clearContextMenu() {
+    if (_pendingContextMenu == null) return;
     _pendingContextMenu = null;
-    notifyListeners();
+    _bumpAlertsVersion();
   }
 
   // --- Settings & Privacy ---
 
   Future<void> updateSettings(BrowserSettings next) async {
-    final themeChanged = next.themeMode != _settings.themeMode ||
-        next.accentColorValue != _settings.accentColorValue;
-    final privacyChanged = next.etpLevel != _settings.etpLevel ||
-        next.httpsOnly != _settings.httpsOnly ||
-        next.themeMode != _settings.themeMode;
-    final coreExtChanged = next.adBlockEnabled != _settings.adBlockEnabled ||
-        next.forceDarkGlobal != _settings.forceDarkGlobal ||
-        next.cosmeticAdBlock != _settings.cosmeticAdBlock ||
-        next.youtubeAppMode != _settings.youtubeAppMode ||
-        next.youtubeBackgroundPlay != _settings.youtubeBackgroundPlay;
+    final prev = _settings;
+    final themeChanged = next.themeMode != prev.themeMode ||
+        next.accentColorValue != prev.accentColorValue;
+    final privacyChanged = next.etpLevel != prev.etpLevel ||
+        next.httpsOnly != prev.httpsOnly ||
+        next.themeMode != prev.themeMode;
+    final coreExtChanged = next.adBlockEnabled != prev.adBlockEnabled ||
+        next.forceDarkGlobal != prev.forceDarkGlobal ||
+        next.cosmeticAdBlock != prev.cosmeticAdBlock ||
+        next.youtubeAppMode != prev.youtubeAppMode ||
+        next.youtubeBackgroundPlay != prev.youtubeBackgroundPlay;
     final mediaChanged =
-        next.youtubeBackgroundPlay != _settings.youtubeBackgroundPlay ||
-            next.youtubeAutoPip != _settings.youtubeAutoPip;
-    final dohChanged = next.dohProvider != _settings.dohProvider;
+        next.youtubeBackgroundPlay != prev.youtubeBackgroundPlay ||
+            next.youtubeAutoPip != prev.youtubeAutoPip;
+    final dohChanged = next.dohProvider != prev.dohProvider;
+    final prevAutoHide = prev.autoHideBottomBar || prev.compactMode;
+    final nextAutoHide = next.autoHideBottomBar || next.compactMode;
+    final autoHideChanged = prevAutoHide != nextAutoHide;
 
     _settings = next;
     if (themeChanged) {
@@ -2782,31 +3842,47 @@ class BrowserController extends ChangeNotifier {
         accent: next.accentColorValue,
       );
     }
-    _schedulePersist();
+    if (!nextAutoHide && _bottomBarHidden) {
+      _bottomBarHidden = false;
+      _syncBottomBarHidden();
+    }
+    _schedulePersist(boot: true);
+    _syncActiveTabChrome();
+    _syncLayoutMode();
     notifyListeners();
 
-    if (privacyChanged) await _syncPrivacyToEngine();
-    if (dohChanged) await _bridge.setDohConfig(next.dohProvider);
-    if (themeChanged) await _syncViewportBackgroundColor();
-    if (coreExtChanged) await _syncCoreExtensionConfig();
+    final tasks = <Future<void>>[];
+    if (privacyChanged) tasks.add(_syncPrivacyToEngine());
+    if (dohChanged) tasks.add(_bridge.setDohConfig(next.dohProvider));
+    if (themeChanged) tasks.add(_syncViewportBackgroundColor());
+    if (coreExtChanged) tasks.add(_syncCoreExtensionConfig());
     if (mediaChanged) {
-      await _bridge.setMediaOptions(
+      tasks.add(_bridge.setMediaOptions(
         backgroundPlay: next.youtubeBackgroundPlay,
         autoPip: next.youtubeAutoPip,
-      );
+      ));
+    }
+    if (autoHideChanged) {
+      tasks.add(_bridge.setAutoHideChromeEnabled(nextAutoHide));
+    }
+    if (tasks.isNotEmpty) {
+      await Future.wait(tasks);
     }
     _enforceMaxWarmTabs();
   }
 
-  Future<void> _syncViewportBackgroundColor() async {
+  int _resolveViewportBackgroundColor() {
     final platformBrightness = PlatformDispatcher.instance.platformBrightness;
-    final color = switch (_settings.themeMode) {
+    return switch (_settings.themeMode) {
       'light' => 0xFFF4F6FB,
       'oled' => 0xFF000000,
       'dark' => 0xFF0B0D13,
       _ => platformBrightness == Brightness.dark ? 0xFF0B0D13 : 0xFFF4F6FB,
     };
-    await _bridge.setViewportBackgroundColor(color);
+  }
+
+  Future<void> _syncViewportBackgroundColor() async {
+    await _bridge.setViewportBackgroundColor(_resolveViewportBackgroundColor());
   }
 
   Future<void> _syncPrivacyToEngine() async {
@@ -2845,7 +3921,7 @@ class BrowserController extends ChangeNotifier {
     );
     if (history) {
       _history.clear();
-      _schedulePersist();
+      _schedulePersist(history: true);
     }
     showBanner('Cleared browsing data');
     notifyListeners();
@@ -2853,20 +3929,39 @@ class BrowserController extends ChangeNotifier {
 
   @override
   void dispose() {
-    if (_persistTimer?.isActive == true) {
+    if (_observingLifecycle) {
+      try {
+        WidgetsBinding.instance.removeObserver(this);
+      } catch (_) {}
+      _observingLifecycle = false;
+    }
+    if (_dirtyBoot || _dirtyHistory || _dirtyLibrary || _dirtyExtensions) {
       _persistTimer?.cancel();
-      _saveToStorage();
+      _statsPersistTimer?.cancel();
+      _saveDirtySlices();
     }
     _disposed = true;
     _eventSub?.cancel();
     _persistTimer?.cancel();
+    _statsPersistTimer?.cancel();
     _sleepTimer?.cancel();
     _bannerTimer?.cancel();
     _spaceRelockTimer?.cancel();
+    _findDebounceTimer?.cancel();
     themeNotifier.dispose();
     progressNotifier.dispose();
     blockedCountNotifier.dispose();
     bannerNotifier.dispose();
+    activeTabChromeNotifier.dispose();
+    layoutModeNotifier.dispose();
+    splitRatioNotifier.dispose();
+    bottomBarHiddenNotifier.dispose();
+    glanceNotifier.dispose();
+    mediaNotifier.dispose();
+    downloadsVersionNotifier.dispose();
+    tabsVersionNotifier.dispose();
+    activeSpaceTabCountNotifier.dispose();
+    alertsVersionNotifier.dispose();
     super.dispose();
   }
 }

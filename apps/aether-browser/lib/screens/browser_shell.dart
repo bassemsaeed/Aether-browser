@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import '../models/browser_models.dart';
 import '../state/browser_controller.dart';
 import '../theme/aether_theme.dart';
 import '../widgets/bottom_bar.dart';
@@ -26,29 +29,41 @@ class BrowserShell extends StatefulWidget {
 
 class _BrowserShellState extends State<BrowserShell> {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
-  // Stable key ensures primary GeckoViewport is NEVER destroyed/recreated on PiP transitions.
+
+  // Persistent keys ensure primary & secondary GeckoViewports are NEVER destroyed/recreated
+  // across Split View, orientation flips, Space Lock, Start Page, or PiP transitions.
   final GlobalKey _primaryGeckoKey = GlobalKey();
+  final GlobalKey _secondaryGeckoKey = GlobalKey();
+
+  // Transform-only split divider drag preview (0 PlatformView resizes per frame).
+  final ValueNotifier<double?> _splitDragRatioNotifier =
+      ValueNotifier<double?>(null);
+
   bool _omniboxOpen = false;
   final TextEditingController _findCtrl = TextEditingController();
+  Timer? _findDebounce;
   String? _shownPromptId;
   String? _shownInstallId;
   PageContextMenuEvent? _shownContextMenu;
-  Brightness? _lastStatusBrightness;
 
   @override
   void initState() {
     super.initState();
-    widget.controller.addListener(_handleControllerAlerts);
+    widget.controller.alertsVersionNotifier.addListener(_handleControllerAlerts);
+    _handleControllerAlerts();
   }
 
   @override
   void dispose() {
-    widget.controller.removeListener(_handleControllerAlerts);
+    widget.controller.alertsVersionNotifier
+        .removeListener(_handleControllerAlerts);
+    _findDebounce?.cancel();
     _findCtrl.dispose();
+    _splitDragRatioNotifier.dispose();
     super.dispose();
   }
 
-  Color? _parseHexColor(String hex) {
+  static Color? _parseHexColor(String hex) {
     final clean = hex.trim().replaceFirst('#', '');
     if (clean.length == 6) {
       final val = int.tryParse('FF$clean', radix: 16);
@@ -58,17 +73,6 @@ class _BrowserShellState extends State<BrowserShell> {
       if (val != null) return Color(val);
     }
     return null;
-  }
-
-  void _syncSystemBarContrast(Brightness topBarBrightness) {
-    if (_lastStatusBrightness == topBarBrightness) return;
-    _lastStatusBrightness = topBarBrightness;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      SystemChrome.setSystemUIOverlayStyle(
-        AetherTheme.overlayStyle(topBarBrightness),
-      );
-    });
   }
 
   void _handleControllerAlerts() {
@@ -119,10 +123,12 @@ class _BrowserShellState extends State<BrowserShell> {
   }
 
   void _openOmnibox() {
+    if (_omniboxOpen) return;
     setState(() => _omniboxOpen = true);
   }
 
   void _closeOmnibox() {
+    if (!_omniboxOpen) return;
     setState(() => _omniboxOpen = false);
   }
 
@@ -132,20 +138,26 @@ class _BrowserShellState extends State<BrowserShell> {
   void _openExtensions() => _pushScreen(
         ExtensionsScreen(
           controller: widget.controller,
-          onOpenUrlInBrowser: (url) => widget.controller.navigateCurrentTab(url),
+          onOpenUrlInBrowser: widget.controller.navigateCurrentTab,
         ),
       );
+
+  void _openLibraryDefault() => _openLibrary(initialTab: 0);
 
   void _openLibrary({int initialTab = 0}) => _pushScreen(
         LibraryScreen(
           controller: widget.controller,
           initialTab: initialTab,
-          onOpenUrl: (url) => widget.controller.navigateCurrentTab(url),
+          onOpenUrl: widget.controller.navigateCurrentTab,
         ),
       );
 
   void _openSettings() =>
       _pushScreen(SettingsScreen(controller: widget.controller));
+
+  void _openShieldSheet() => _showShieldSheet(context);
+
+  void _openMenuSheet() => _showMenuSheet(context);
 
   void _handleSlashCommand(String commandId) {
     final ctrl = widget.controller;
@@ -194,346 +206,709 @@ class _BrowserShellState extends State<BrowserShell> {
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: widget.controller,
-      builder: (context, _) {
-        final ctrl = widget.controller;
-        if (!ctrl.initialized) {
+    final ctrl = widget.controller;
+    final theme = Theme.of(context);
+    final bg = theme.scaffoldBackgroundColor;
+    final padding = MediaQuery.paddingOf(context);
+    final topInset = padding.top;
+    final bottomInset = padding.bottom;
+
+    return ValueListenableBuilder<LayoutModeState>(
+      valueListenable: ctrl.layoutModeNotifier,
+      builder: (context, layout, _) {
+        if (!layout.initialized) {
           return const Scaffold(
             body: Center(child: CircularProgressIndicator()),
           );
         }
 
-        final tab = ctrl.activeTab;
-        final theme = Theme.of(context);
-        final isDark = theme.brightness == Brightness.dark;
-        final bg = theme.scaffoldBackgroundColor;
-        final spaceLocked = ctrl.isSpaceCurrentlyLocked(ctrl.activeSpace);
-        final isPip = ctrl.isInPipMode;
-
-        // Seamlessly fuse Android status bar with live webpage's top background color
-        final pageTopColor = (!isPip && !tab.isHomePage && !spaceLocked)
-            ? _parseHexColor(tab.themeColorHex)
-            : null;
-        final effectiveTopColor = isPip
-            ? Colors.black
-            : (pageTopColor ?? bg);
-        final topBarBrightness =
-            ThemeData.estimateBrightnessForColor(effectiveTopColor);
-        _syncSystemBarContrast(topBarBrightness);
-
-        final showWebSurface =
-            isPip || (!tab.isHomePage && !spaceLocked && !ctrl.engineOverlayHidden);
+        final isPip = layout.isPipMode;
+        final spaceLocked = layout.isSpaceLocked;
         final sidebar = ZenSidebarDrawer(
           controller: ctrl,
           onOpenExtensions: _openExtensions,
-          onOpenLibrary: () => _openLibrary(initialTab: 0),
+          onOpenLibrary: _openLibraryDefault,
           onOpenSettings: _openSettings,
           onOpenFullTabGrid: _openTabStudio,
         );
 
-        final hideBar = isPip ||
-            _omniboxOpen ||
-            ctrl.isFullScreen ||
-            spaceLocked ||
-            (!tab.isHomePage &&
-                (ctrl.bottomBarHidden || ctrl.settings.compactMode));
+        final shellScaffold = PopScope(
+          canPop: false,
+          onPopInvokedWithResult: (didPop, _) async {
+            if (didPop) return;
+            if (ctrl.isGlanceOpen) {
+              await ctrl.closeGlance();
+              return;
+            }
+            if (_omniboxOpen) {
+              _closeOmnibox();
+              return;
+            }
+            if (ctrl.findBarOpen) {
+              ctrl.toggleFindBar(false);
+              return;
+            }
+            final tab = ctrl.activeTab;
+            final lockedNow = ctrl.isSpaceCurrentlyLocked(ctrl.activeSpace);
+            if (!lockedNow && !tab.isHomePage && tab.canGoBack) {
+              await ctrl.goBack();
+              return;
+            }
+            if (!lockedNow && !tab.isHomePage) {
+              await ctrl.navigateCurrentTab('aether://home');
+              return;
+            }
+            await SystemNavigator.pop();
+          },
+          child: Scaffold(
+            key: _scaffoldKey,
+            backgroundColor: isPip ? Colors.black : bg,
+            // Prevent Omnibox IME keyboard animation from resizing GeckoViewport!
+            resizeToAvoidBottomInset: !_omniboxOpen,
+            drawer: isPip || layout.sidebarOnRight ? null : sidebar,
+            endDrawer: isPip || !layout.sidebarOnRight ? null : sidebar,
+            drawerScrimColor: Colors.black.withValues(alpha: 0.34),
+            drawerEdgeDragWidth: 28,
+            body: Column(
+              children: [
+                if (!isPip &&
+                    layout.isFindBarOpen &&
+                    !layout.isHomePage &&
+                    !spaceLocked)
+                  _buildFindBar(context, ctrl),
+                Expanded(
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      // Persistent GeckoViewport Stage (primary NEVER unmounts across
+                      // Normal, Split View, Orientation Flip, Space Lock, Home, or PiP!)
+                      _buildPersistentViewportStage(
+                        context,
+                        ctrl,
+                        layout,
+                        bg,
+                        topInset,
+                      ),
 
-        final topInset = MediaQuery.of(context).padding.top;
-        final showTopStatusStrip =
-            !isPip && !ctrl.isFullScreen && !ctrl.findBarOpen && !tab.isHomePage && !spaceLocked;
+                      // Subtle Mid-Screen Zen Sidebar Pull Handle (avoids Android edge-back conflict)
+                      if (!isPip && !_omniboxOpen && !layout.isFullscreen)
+                        ValueListenableBuilder<GlanceOverlayState>(
+                          valueListenable: ctrl.glanceNotifier,
+                          builder: (context, glance, _) {
+                            if (glance.isOpen) return const SizedBox.shrink();
+                            return _buildSidebarPullHandle(
+                                context, ctrl, layout);
+                          },
+                        ),
 
-        return AnnotatedRegion<SystemUiOverlayStyle>(
-          value: AetherTheme.overlayStyle(topBarBrightness),
-          child: PopScope(
-            canPop: false,
-            onPopInvokedWithResult: (didPop, _) async {
-              if (didPop) return;
-              if (ctrl.isGlanceOpen) {
-                await ctrl.closeGlance();
-                return;
-              }
-              if (_omniboxOpen) {
-                _closeOmnibox();
-                return;
-              }
-              if (ctrl.findBarOpen) {
-                ctrl.toggleFindBar(false);
-                return;
-              }
-              if (!spaceLocked && !tab.isHomePage && tab.canGoBack) {
-                await ctrl.goBack();
-                return;
-              }
-              if (!spaceLocked && !tab.isHomePage) {
-                await ctrl.navigateCurrentTab('aether://home');
-                return;
-              }
-              await SystemNavigator.pop();
-            },
-            child: Scaffold(
-              key: _scaffoldKey,
-              backgroundColor: isPip ? Colors.black : bg,
-              resizeToAvoidBottomInset: true,
-              drawer: isPip || ctrl.settings.sidebarOnRight ? null : sidebar,
-              endDrawer: isPip || !ctrl.settings.sidebarOnRight ? null : sidebar,
-              drawerScrimColor: Colors.black.withValues(alpha: 0.34),
-              drawerEdgeDragWidth: 28,
-              body: Column(
-                children: [
-                  if (!isPip && ctrl.findBarOpen && !tab.isHomePage && !spaceLocked)
-                    _buildFindBar(context, ctrl),
+                      // Transform-Only Bottom Capsule Bar + Reveal Pill + Background Media Pill
+                      _buildChromeOverlays(
+                        context,
+                        ctrl,
+                        layout,
+                        bottomInset,
+                      ),
 
-                  Expanded(
+                      // Zen Glance Floating Preview Modal (scoped to glanceNotifier)
+                      if (!isPip)
+                        ValueListenableBuilder<GlanceOverlayState>(
+                          valueListenable: ctrl.glanceNotifier,
+                          builder: (context, glance, _) {
+                            if (!glance.isOpen) {
+                              return const SizedBox.shrink();
+                            }
+                            return _buildZenGlanceModal(
+                              context,
+                              ctrl,
+                              glance,
+                              bg,
+                              topInset,
+                              bottomInset,
+                            );
+                          },
+                        ),
+
+                      // Zen Floating Spotlight / Command URL Bar
+                      if (!isPip && _omniboxOpen)
+                        OmniboxOverlay(
+                          controller: ctrl,
+                          onClose: _closeOmnibox,
+                          onCommand: _handleSlashCommand,
+                        ),
+
+                      // Isolated Transient Status Pill (zero root BrowserShell rebuilds)
+                      if (!isPip)
+                        Positioned(
+                          top: topInset + 10,
+                          left: 20,
+                          right: 20,
+                          child: IgnorePointer(
+                            child: ValueListenableBuilder<String?>(
+                              valueListenable: ctrl.bannerNotifier,
+                              builder: (_, banner, _) {
+                                if (banner == null) {
+                                  return const SizedBox.shrink();
+                                }
+                                return Center(
+                                  child: GlassSurface(
+                                    borderRadius: BorderRadius.circular(24),
+                                    tintColor: const Color(0xF5151924),
+                                    borderColor:
+                                        Colors.white.withValues(alpha: 0.20),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 16,
+                                      vertical: 9,
+                                    ),
+                                    child: Text(
+                                      banner,
+                                      style: const TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+
+        // Single clean AnnotatedRegion driven narrowly by activeTabChromeNotifier.
+        // Passing shellScaffold as `child` guarantees themeColor changes NEVER rebuild Scaffold!
+        return ValueListenableBuilder<ActiveTabChromeState>(
+          valueListenable: ctrl.activeTabChromeNotifier,
+          child: shellScaffold,
+          builder: (_, chrome, child) {
+            final pageTopColor = (!isPip && !chrome.isHomePage && !spaceLocked)
+                ? _parseHexColor(chrome.themeColorHex)
+                : null;
+            final effectiveTopColor =
+                isPip ? Colors.black : (pageTopColor ?? bg);
+            final topBarBrightness =
+                ThemeData.estimateBrightnessForColor(effectiveTopColor);
+            return AnnotatedRegion<SystemUiOverlayStyle>(
+              value: AetherTheme.overlayStyle(topBarBrightness),
+              child: child!,
+            );
+          },
+        );
+      },
+    );
+  }
+
+  /// Stable viewport stage keeping primary `GeckoViewport` mounted at index 0
+  /// across EVERY layout transition (Normal, Split, Row/Column flip, Lock, Home, PiP).
+  ///
+  /// PiP safety invariant: when `layout.isPipMode == true`, primary `GeckoViewport`
+  /// is guaranteed full-bleed `(0, 0, maxW, maxH)` with `Offstage(offstage: false)`.
+  Widget _buildPersistentViewportStage(
+    BuildContext context,
+    BrowserController ctrl,
+    LayoutModeState layout,
+    Color bg,
+    double topInset,
+  ) {
+    final isPip = layout.isPipMode;
+    final spaceLocked = layout.isSpaceLocked;
+    final secondaryTab = layout.isSplitView ? ctrl.splitTab : null;
+    final isSplit = !isPip && !spaceLocked && secondaryTab != null;
+    final isRow = layout.splitHorizontal;
+    final showTopStatusStrip = !isPip &&
+        layout.showStatusStrip &&
+        !layout.isFullscreen &&
+        !layout.isFindBarOpen &&
+        !layout.isHomePage &&
+        !spaceLocked &&
+        !isSplit;
+    final stripH = (showTopStatusStrip && topInset > 0) ? topInset : 0.0;
+
+    // PiP MUST ALWAYS keep the primary GeckoViewport visible and full-bleed!
+    final showPrimaryWeb = isPip ||
+        (!layout.isHomePage && !spaceLocked && !layout.engineOverlayHidden);
+
+    return ValueListenableBuilder<double>(
+      valueListenable: ctrl.splitRatioNotifier,
+      builder: (context, splitRatio, _) {
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final maxW = constraints.maxWidth;
+            final maxH = constraints.maxHeight;
+
+            double p1Left = 0;
+            double p1Top = stripH;
+            double p1Width = maxW;
+            double p1Height = (maxH - stripH).clamp(0.0, 10000.0);
+
+            double divLeft = 0;
+            double divTop = 0;
+            double divWidth = 0;
+            double divHeight = 0;
+
+            double p2Left = 0;
+            double p2Top = 0;
+            double p2Width = 0;
+            double p2Height = 0;
+
+            const double dividerSize = 32.0;
+            double splitTop = 0;
+            double splitH = maxH;
+            double usable = 120.0;
+
+            if (isSplit) {
+              splitTop = topInset;
+              splitH = (maxH - splitTop).clamp(120.0, 4000.0);
+              final totalExtent = isRow ? maxW : splitH;
+              usable = (totalExtent - dividerSize).clamp(120.0, 4000.0);
+              final clampedRatio = splitRatio.clamp(0.22, 0.78);
+              final firstSize = usable * clampedRatio;
+              final secondSize = (usable - firstSize).clamp(40.0, 4000.0);
+
+              if (isRow) {
+                p1Left = 0;
+                p1Top = splitTop;
+                p1Width = firstSize;
+                p1Height = splitH;
+
+                divLeft = firstSize;
+                divTop = splitTop;
+                divWidth = dividerSize;
+                divHeight = splitH;
+
+                p2Left = firstSize + dividerSize;
+                p2Top = splitTop;
+                p2Width = secondSize;
+                p2Height = splitH;
+              } else {
+                p1Left = 0;
+                p1Top = splitTop;
+                p1Width = maxW;
+                p1Height = firstSize;
+
+                divLeft = 0;
+                divTop = splitTop + firstSize;
+                divWidth = maxW;
+                divHeight = dividerSize;
+
+                p2Left = 0;
+                p2Top = splitTop + firstSize + dividerSize;
+                p2Width = maxW;
+                p2Height = secondSize;
+              }
+            }
+
+            final showSecondaryWeb =
+                isSplit && !secondaryTab.isHomePage && !layout.engineOverlayHidden;
+
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                // 0. Persistent Primary GeckoViewport — ALWAYS child 0, NEVER unmounts!
+                Positioned(
+                  left: p1Left,
+                  top: p1Top,
+                  width: p1Width,
+                  height: p1Height,
+                  child: Offstage(
+                    offstage: !showPrimaryWeb,
+                    child: GeckoViewport(
+                      key: _primaryGeckoKey,
+                      slot: 'primary',
+                      backgroundColor: isPip ? Colors.black : bg,
+                    ),
+                  ),
+                ),
+
+                // 1. Primary Start Page overlay (when on aether://home)
+                if (!isPip && !spaceLocked && layout.isHomePage)
+                  Positioned(
+                    left: p1Left,
+                    top: p1Top,
+                    width: p1Width,
+                    height: p1Height,
+                    child: NewTabPage(
+                      controller: ctrl,
+                      onOpenOmnibox: _openOmnibox,
+                      onOpenExtensions: _openExtensions,
+                      onOpenLibrary: _openLibraryDefault,
+                      onOpenSidebar: _openZenSidebar,
+                    ),
+                  ),
+
+                // 2. Isolated Top Status Strip in dedicated RepaintBoundary
+                if (stripH > 0)
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    top: 0,
+                    height: stripH,
+                    child: RepaintBoundary(
+                      child: ValueListenableBuilder<ActiveTabChromeState>(
+                        valueListenable: ctrl.activeTabChromeNotifier,
+                        builder: (_, chrome, _) {
+                          final effectiveTopColor =
+                              _parseHexColor(chrome.themeColorHex) ?? bg;
+                          return AnimatedContainer(
+                            duration: const Duration(milliseconds: 180),
+                            color: effectiveTopColor,
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+
+                // 3. Split View Secondary Pane (keyed so Row<->Column flip never unmounts it)
+                if (isSplit)
+                  Positioned(
+                    left: p2Left,
+                    top: p2Top,
+                    width: p2Width,
+                    height: p2Height,
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
-                        // Primary Viewport, Locked Space Shield, or True Zen Split View
-                        if (!isPip && spaceLocked)
-                          _buildLockedWorkspaceScreen(context, ctrl)
-                        else if (!isPip && ctrl.isSplitViewActive)
-                          _buildSplitViewWorkspace(context, ctrl, bg)
-                        else
-                          Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              // Persistent GeckoViewport — NEVER unmounted on PiP or drawer open!
-                              Offstage(
-                                offstage: !showWebSurface,
-                                child: Column(
-                                  children: [
-                                    if (showTopStatusStrip && topInset > 0)
-                                      AnimatedContainer(
-                                        duration:
-                                            const Duration(milliseconds: 180),
-                                        height: topInset,
-                                        width: double.infinity,
-                                        color: effectiveTopColor,
-                                      ),
-                                    Expanded(
-                                      child: RepaintBoundary(
-                                        child: GeckoViewport(
-                                          key: _primaryGeckoKey,
-                                          slot: 'primary',
-                                          backgroundColor:
-                                              isPip ? Colors.black : bg,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              if (!isPip && tab.isHomePage)
-                                NewTabPage(
-                                  controller: ctrl,
-                                  onOpenOmnibox: _openOmnibox,
-                                  onOpenExtensions: _openExtensions,
-                                  onOpenLibrary: () =>
-                                      _openLibrary(initialTab: 0),
-                                  onOpenSidebar: _openZenSidebar,
-                                ),
-                            ],
+                        Offstage(
+                          offstage: !showSecondaryWeb,
+                          child: GeckoViewport(
+                            key: _secondaryGeckoKey,
+                            slot: 'secondary',
+                            backgroundColor: bg,
                           ),
-
-                        // Subtle Mid-Screen Zen Sidebar Pull Handle (avoids Android edge-back conflict)
-                        if (!isPip &&
-                            !_omniboxOpen &&
-                            !ctrl.isFullScreen &&
-                            !ctrl.isGlanceOpen)
-                          _buildSidebarPullHandle(context, ctrl),
-
-                        // Zen Layered Glass Bottom Capsule Bar (or YouTube Native Pro Bar)
-                        if (!hideBar)
-                          Positioned(
-                            left: 0,
-                            right: 0,
-                            bottom: 0,
-                            child: AetherBottomBar(
-                              controller: ctrl,
-                              onOpenOmnibox: _openOmnibox,
-                              onOpenSidebar: _openZenSidebar,
-                              onOpenShieldSheet: () =>
-                                  _showShieldSheet(context),
-                              onOpenMenuSheet: () => _showMenuSheet(context),
-                            ),
-                          ),
-
-                        // High-Contrast Compact Mode / Auto-hidden Reveal Pill
-                        if (hideBar &&
-                            !isPip &&
-                            !spaceLocked &&
-                            !_omniboxOpen &&
-                            !ctrl.isFullScreen &&
-                            !ctrl.isGlanceOpen)
-                          Positioned(
-                            left: 0,
-                            right: 0,
-                            bottom: MediaQuery.of(context).padding.bottom + 12,
-                            child: Center(
-                              child: GestureDetector(
-                                onTap: () {
-                                  HapticFeedback.selectionClick();
-                                  if (ctrl.settings.compactMode) {
-                                    _openOmnibox();
-                                  } else {
-                                    ctrl.setBottomBarHidden(false);
-                                  }
-                                },
-                                onLongPress: () {
-                                  HapticFeedback.mediumImpact();
-                                  ctrl.toggleCompactMode();
-                                },
-                                child: GlassSurface(
-                                  borderRadius: BorderRadius.circular(22),
-                                  tintColor: isDark
-                                      ? const Color(0xF5151924)
-                                      : const Color(0xF7111827),
-                                  borderColor: isDark
-                                      ? Colors.white.withValues(alpha: 0.24)
-                                      : Colors.white.withValues(alpha: 0.18),
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 14,
-                                    vertical: 8,
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      if (!tab.isHomePage)
-                                        Padding(
-                                          padding:
-                                              const EdgeInsets.only(right: 7),
-                                          child: SiteFavicon(
-                                            url: tab.url,
-                                            faviconUrl: tab.faviconUrl,
-                                            fallbackText: tab.monogram,
-                                            accentColor: Color(
-                                                ctrl.activeSpace.colorValue),
-                                            size: 16,
-                                            borderRadius: 5,
-                                          ),
-                                        )
-                                      else
-                                        Container(
-                                          width: 7,
-                                          height: 7,
-                                          margin:
-                                              const EdgeInsets.only(right: 7),
-                                          decoration: BoxDecoration(
-                                            color: Color(
-                                                ctrl.activeSpace.colorValue),
-                                            shape: BoxShape.circle,
-                                          ),
-                                        ),
-                                      ConstrainedBox(
-                                        constraints:
-                                            const BoxConstraints(maxWidth: 190),
-                                        child: Text(
-                                          tab.displayHost,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.w700,
-                                            letterSpacing: -0.1,
-                                            color: Colors.white,
-                                          ),
-                                        ),
-                                      ),
-                                      const SizedBox(width: 5),
-                                      const Icon(
-                                        Icons.keyboard_arrow_up_rounded,
-                                        size: 15,
-                                        color: Colors.white70,
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-
-                        // Global Background Media Mini-Player (appears when another tab plays audio/video)
-                        if (!isPip &&
-                            !hideBar &&
-                            !_omniboxOpen &&
-                            !ctrl.isGlanceOpen &&
-                            ctrl.isMediaPlayingInBackground)
-                          Positioned(
-                            left: 14,
-                            right: 14,
-                            bottom:
-                                MediaQuery.of(context).padding.bottom + 76,
-                            child: _buildBackgroundMediaPill(context, ctrl),
-                          ),
-
-                        // Zen Glance Floating Preview Modal
-                        if (!isPip && ctrl.isGlanceOpen)
-                          _buildZenGlanceModal(context, ctrl, bg),
-
-                        // Zen Floating Spotlight / Command URL Bar
-                        if (!isPip && _omniboxOpen)
-                          OmniboxOverlay(
-                            controller: ctrl,
-                            onClose: _closeOmnibox,
-                            onCommand: _handleSlashCommand,
-                          ),
-
-                        // Isolated Transient Status Pill (zero root BrowserShell rebuilds)
-                        if (!isPip)
-                          Positioned(
-                            top: topInset + 10,
-                            left: 20,
-                            right: 20,
-                            child: IgnorePointer(
-                              child: ValueListenableBuilder<String?>(
-                                valueListenable: ctrl.bannerNotifier,
-                                builder: (_, banner, _) {
-                                  if (banner == null) {
-                                    return const SizedBox.shrink();
-                                  }
-                                  return Center(
-                                    child: GlassSurface(
-                                      borderRadius: BorderRadius.circular(24),
-                                      tintColor: const Color(0xF5151924),
-                                      borderColor: Colors.white
-                                          .withValues(alpha: 0.20),
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 16,
-                                        vertical: 9,
-                                      ),
-                                      child: Text(
-                                        banner,
-                                        style: const TextStyle(
-                                          fontSize: 12.5,
-                                          fontWeight: FontWeight.w600,
-                                          color: Colors.white,
-                                        ),
-                                      ),
-                                    ),
-                                  );
-                                },
-                              ),
+                        ),
+                        if (secondaryTab.isHomePage)
+                          Center(
+                            child: FilledButton(
+                              onPressed: _openOmnibox,
+                              child: const Text('Load page in Split Pane'),
                             ),
                           ),
                       ],
                     ),
                   ),
+
+                // 4. Split View Divider Bar (drag drives transform-only preview; commits onPanEnd)
+                if (isSplit)
+                  Positioned(
+                    left: divLeft,
+                    top: divTop,
+                    width: divWidth,
+                    height: divHeight,
+                    child: _buildSplitDividerBar(
+                      context,
+                      ctrl,
+                      layout,
+                      secondaryTab,
+                      isRow: isRow,
+                      usableExtent: usable,
+                    ),
+                  ),
+
+                // 5. Transform-Only Split Drag Visual Guide Overlay (0 PlatformView resizes during drag!)
+                if (isSplit)
+                  ValueListenableBuilder<double?>(
+                    valueListenable: _splitDragRatioNotifier,
+                    builder: (_, dragRatio, _) {
+                      if (dragRatio == null) return const SizedBox.shrink();
+                      final guidePos = usable * dragRatio;
+                      final spaceColor = Color(layout.activeSpaceColorValue);
+                      return IgnorePointer(
+                        child: RepaintBoundary(
+                          child: Align(
+                            alignment: Alignment.topLeft,
+                            child: Transform.translate(
+                              offset: isRow
+                                  ? Offset(guidePos, splitTop)
+                                  : Offset(0, splitTop + guidePos),
+                              child: Container(
+                                width: isRow ? dividerSize : maxW,
+                                height: isRow ? splitH : dividerSize,
+                                alignment: Alignment.center,
+                                color: spaceColor.withValues(alpha: 0.22),
+                                child: Container(
+                                  width: isRow ? 3 : 48,
+                                  height: isRow ? 48 : 3,
+                                  decoration: BoxDecoration(
+                                    color: spaceColor,
+                                    borderRadius: BorderRadius.circular(3),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+
+                // 6. Locked Space Shield Screen (sits above offstage GeckoViewport)
+                if (!isPip && spaceLocked)
+                  Positioned.fill(
+                    child: _buildLockedWorkspaceScreen(context, ctrl),
+                  ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildSplitDividerBar(
+    BuildContext context,
+    BrowserController ctrl,
+    LayoutModeState layout,
+    BrowserTab secondary, {
+    required bool isRow,
+    required double usableExtent,
+  }) {
+    final spaceColor = Color(layout.activeSpaceColorValue);
+    final scheme = Theme.of(context).colorScheme;
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onPanStart: (_) {
+        _splitDragRatioNotifier.value = ctrl.splitRatioNotifier.value;
+      },
+      onPanUpdate: (details) {
+        final delta = isRow ? details.delta.dx : details.delta.dy;
+        final current =
+            _splitDragRatioNotifier.value ?? ctrl.splitRatioNotifier.value;
+        _splitDragRatioNotifier.value =
+            (current + delta / usableExtent).clamp(0.22, 0.78);
+      },
+      onPanEnd: (_) {
+        final committed = _splitDragRatioNotifier.value;
+        _splitDragRatioNotifier.value = null;
+        if (committed != null) {
+          ctrl.updateSplitRatio(committed, persist: true);
+        }
+      },
+      onPanCancel: () {
+        final committed = _splitDragRatioNotifier.value;
+        _splitDragRatioNotifier.value = null;
+        if (committed != null) {
+          ctrl.updateSplitRatio(committed, persist: true);
+        }
+      },
+      child: Container(
+        color: scheme.surface,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        child: isRow
+            ? Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  IconButton(
+                    padding: EdgeInsets.zero,
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.swap_horiz_rounded, size: 17),
+                    onPressed: ctrl.swapSplitPanes,
+                  ),
+                  IconButton(
+                    padding: EdgeInsets.zero,
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.splitscreen_rounded, size: 17),
+                    onPressed: ctrl.toggleSplitOrientation,
+                  ),
+                  IconButton(
+                    padding: EdgeInsets.zero,
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.close_rounded, size: 17),
+                    onPressed: ctrl.closeSplitView,
+                  ),
+                ],
+              )
+            : Row(
+                children: [
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: spaceColor,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: ValueListenableBuilder<ActiveTabChromeState>(
+                      valueListenable: ctrl.activeTabChromeNotifier,
+                      builder: (_, chrome, _) => Text(
+                        '${chrome.host}  |  ${secondary.displayHost}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Swap Panes',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.swap_vert_rounded, size: 17),
+                    onPressed: ctrl.swapSplitPanes,
+                  ),
+                  IconButton(
+                    tooltip: 'Side-by-Side / Stacked',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.view_column_outlined, size: 17),
+                    onPressed: ctrl.toggleSplitOrientation,
+                  ),
+                  IconButton(
+                    tooltip: 'Close Split View',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.close_rounded, size: 17),
+                    onPressed: ctrl.closeSplitView,
+                  ),
                 ],
               ),
+      ),
+    );
+  }
+
+  /// Transform-only Bottom Bar + Reveal Pill + Background Media Pill.
+  /// Keeps AetherBottomBar and Reveal Pill mounted in separate RepaintBoundarys
+  /// so scroll direction flips only animate a GPU TransformLayer (zero unmount/remount!).
+  Widget _buildChromeOverlays(
+    BuildContext context,
+    BrowserController ctrl,
+    LayoutModeState layout,
+    double bottomInset,
+  ) {
+    final isPip = layout.isPipMode;
+    final spaceLocked = layout.isSpaceLocked;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    return ValueListenableBuilder<bool>(
+      valueListenable: ctrl.bottomBarHiddenNotifier,
+      builder: (context, scrollHidden, _) {
+        final hideBar = isPip ||
+            _omniboxOpen ||
+            layout.isFullscreen ||
+            spaceLocked ||
+            (!layout.isHomePage && (scrollHidden || layout.isCompactMode));
+
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            // 1. Transform-Only Bottom Capsule Bar (never unmounts on scroll!)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: IgnorePointer(
+                ignoring: hideBar,
+                child: ExcludeSemantics(
+                  excluding: hideBar,
+                  child: AnimatedSlide(
+                    offset: hideBar ? const Offset(0, 1.5) : Offset.zero,
+                    duration: const Duration(milliseconds: 220),
+                    curve: Curves.easeOutCubic,
+                    child: Offstage(
+                      offstage: isPip,
+                      child: AetherBottomBar(
+                        controller: ctrl,
+                        onOpenOmnibox: _openOmnibox,
+                        onOpenSidebar: _openZenSidebar,
+                        onOpenShieldSheet: _openShieldSheet,
+                        onOpenMenuSheet: _openMenuSheet,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ),
-          ),
+
+            // 2. Transform-Only Compact / Auto-Hidden Reveal Pill (never unmounts on scroll!)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: bottomInset + 12,
+              child: ValueListenableBuilder<GlanceOverlayState>(
+                valueListenable: ctrl.glanceNotifier,
+                builder: (_, glance, _) {
+                  final showReveal = hideBar &&
+                      !isPip &&
+                      !spaceLocked &&
+                      !_omniboxOpen &&
+                      !layout.isFullscreen &&
+                      !glance.isOpen;
+                  return IgnorePointer(
+                    ignoring: !showReveal,
+                    child: ExcludeSemantics(
+                      excluding: !showReveal,
+                      child: AnimatedSlide(
+                        offset:
+                            showReveal ? Offset.zero : const Offset(0, 3.0),
+                        duration: const Duration(milliseconds: 200),
+                        curve: Curves.easeOutCubic,
+                        child: Offstage(
+                          offstage: isPip || layout.isHomePage,
+                          child: RepaintBoundary(
+                            child: Center(
+                              child: _CompactRevealPill(
+                                controller: ctrl,
+                                isDark: isDark,
+                                isCompactMode: layout.isCompactMode,
+                                onOpenOmnibox: _openOmnibox,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+
+            // 3. Global Background Media Mini-Player (scoped to mediaNotifier)
+            if (!isPip && !hideBar && !_omniboxOpen)
+              Positioned(
+                left: 14,
+                right: 14,
+                bottom: bottomInset + 76,
+                child: ValueListenableBuilder<GlanceOverlayState>(
+                  valueListenable: ctrl.glanceNotifier,
+                  builder: (_, glance, _) {
+                    if (glance.isOpen) return const SizedBox.shrink();
+                    return ValueListenableBuilder<BackgroundMediaState>(
+                      valueListenable: ctrl.mediaNotifier,
+                      builder: (_, media, _) {
+                        if (!media.isPlaying || !media.isBackground) {
+                          return const SizedBox.shrink();
+                        }
+                        return _buildBackgroundMediaPill(
+                          ctrl,
+                          media,
+                          Color(layout.activeSpaceColorValue),
+                        );
+                      },
+                    );
+                  },
+                ),
+              ),
+          ],
         );
       },
     );
   }
 
   Widget _buildBackgroundMediaPill(
-    BuildContext context,
     BrowserController ctrl,
+    BackgroundMediaState media,
+    Color spaceColor,
   ) {
-    final spaceColor = Color(ctrl.activeSpace.colorValue);
     final label =
-        ctrl.mediaTitle.isNotEmpty ? ctrl.mediaTitle : 'Playing in background';
+        media.title.isNotEmpty ? media.title : 'Playing in background';
     return GlassSurface(
       height: 44,
       borderRadius: BorderRadius.circular(22),
@@ -561,8 +936,8 @@ class _BrowserShellState extends State<BrowserShell> {
               behavior: HitTestBehavior.opaque,
               onTap: () {
                 HapticFeedback.selectionClick();
-                if (ctrl.mediaTabId.isNotEmpty) {
-                  ctrl.activateTab(ctrl.mediaTabId);
+                if (media.tabId.isNotEmpty) {
+                  ctrl.activateTab(media.tabId);
                 }
               },
               child: Text(
@@ -578,15 +953,15 @@ class _BrowserShellState extends State<BrowserShell> {
             ),
           ),
           IconButton(
-            tooltip: ctrl.isMediaMuted ? 'Unmute' : 'Mute',
+            tooltip: media.isMuted ? 'Unmute' : 'Mute',
             padding: EdgeInsets.zero,
             constraints: const BoxConstraints.tightFor(width: 34, height: 34),
             icon: Icon(
-              ctrl.isMediaMuted
+              media.isMuted
                   ? Icons.volume_off_rounded
                   : Icons.volume_up_rounded,
               size: 18,
-              color: ctrl.isMediaMuted ? Colors.amberAccent : Colors.white70,
+              color: media.isMuted ? Colors.amberAccent : Colors.white70,
             ),
             onPressed: () {
               HapticFeedback.selectionClick();
@@ -594,11 +969,11 @@ class _BrowserShellState extends State<BrowserShell> {
             },
           ),
           IconButton(
-            tooltip: ctrl.isMediaPlaying ? 'Pause' : 'Play',
+            tooltip: media.isPlaying ? 'Pause' : 'Play',
             padding: EdgeInsets.zero,
             constraints: const BoxConstraints.tightFor(width: 34, height: 34),
             icon: Icon(
-              ctrl.isMediaPlaying
+              media.isPlaying
                   ? Icons.pause_rounded
                   : Icons.play_arrow_rounded,
               size: 20,
@@ -697,9 +1072,10 @@ class _BrowserShellState extends State<BrowserShell> {
   Widget _buildSidebarPullHandle(
     BuildContext context,
     BrowserController ctrl,
+    LayoutModeState layout,
   ) {
-    final onRight = ctrl.settings.sidebarOnRight;
-    final spaceColor = Color(ctrl.activeSpace.colorValue);
+    final onRight = layout.sidebarOnRight;
+    final spaceColor = Color(layout.activeSpaceColorValue);
     final scheme = Theme.of(context).colorScheme;
 
     return Positioned(
@@ -749,151 +1125,15 @@ class _BrowserShellState extends State<BrowserShell> {
     );
   }
 
-  // --- True Zen Split View (Stacked Top/Bottom or Side-by-Side) ---
-
-  Widget _buildSplitViewWorkspace(
-    BuildContext context,
-    BrowserController ctrl,
-    Color bg,
-  ) {
-    final primary = ctrl.activeTab;
-    final secondary = ctrl.splitTab!;
-    final spaceColor = Color(ctrl.activeSpace.colorValue);
-    final scheme = Theme.of(context).colorScheme;
-
-    return SafeArea(
-      bottom: false,
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final isRow = ctrl.splitSideBySide;
-          final totalExtent =
-              isRow ? constraints.maxWidth : constraints.maxHeight;
-          const dividerSize = 32.0;
-          final usable = (totalExtent - dividerSize).clamp(120.0, 4000.0);
-          final firstSize = usable * ctrl.splitRatio;
-          final secondSize = usable - firstSize;
-
-          final pane1 = SizedBox(
-            width: isRow ? firstSize : constraints.maxWidth,
-            height: isRow ? constraints.maxHeight : firstSize,
-            child: primary.isHomePage
-                ? NewTabPage(
-                    controller: ctrl,
-                    onOpenOmnibox: _openOmnibox,
-                    onOpenExtensions: _openExtensions,
-                    onOpenLibrary: () => _openLibrary(initialTab: 0),
-                    onOpenSidebar: _openZenSidebar,
-                  )
-                : GeckoViewport(slot: 'primary', backgroundColor: bg),
-          );
-
-          final dividerBar = GestureDetector(
-            onPanUpdate: (details) {
-              final delta = isRow ? details.delta.dx : details.delta.dy;
-              ctrl.setSplitRatio(ctrl.splitRatio + delta / usable);
-            },
-            child: Container(
-              width: isRow ? dividerSize : constraints.maxWidth,
-              height: isRow ? constraints.maxHeight : dividerSize,
-              color: scheme.surface,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              child: isRow
-                  ? Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        IconButton(
-                          padding: EdgeInsets.zero,
-                          visualDensity: VisualDensity.compact,
-                          icon: const Icon(Icons.swap_horiz_rounded, size: 17),
-                          onPressed: ctrl.swapSplitPanes,
-                        ),
-                        IconButton(
-                          padding: EdgeInsets.zero,
-                          visualDensity: VisualDensity.compact,
-                          icon: const Icon(Icons.splitscreen_rounded, size: 17),
-                          onPressed: ctrl.toggleSplitOrientation,
-                        ),
-                        IconButton(
-                          padding: EdgeInsets.zero,
-                          visualDensity: VisualDensity.compact,
-                          icon: const Icon(Icons.close_rounded, size: 17),
-                          onPressed: ctrl.closeSplitView,
-                        ),
-                      ],
-                    )
-                  : Row(
-                      children: [
-                        Container(
-                          width: 6,
-                          height: 6,
-                          decoration: BoxDecoration(
-                            color: spaceColor,
-                            shape: BoxShape.circle,
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            '${primary.displayHost}  |  ${secondary.displayHost}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                              color: scheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: 'Swap Panes',
-                          visualDensity: VisualDensity.compact,
-                          icon: const Icon(Icons.swap_vert_rounded, size: 17),
-                          onPressed: ctrl.swapSplitPanes,
-                        ),
-                        IconButton(
-                          tooltip: 'Side-by-Side / Stacked',
-                          visualDensity: VisualDensity.compact,
-                          icon: const Icon(Icons.view_column_outlined, size: 17),
-                          onPressed: ctrl.toggleSplitOrientation,
-                        ),
-                        IconButton(
-                          tooltip: 'Close Split View',
-                          visualDensity: VisualDensity.compact,
-                          icon: const Icon(Icons.close_rounded, size: 17),
-                          onPressed: ctrl.closeSplitView,
-                        ),
-                      ],
-                    ),
-            ),
-          );
-
-          final pane2 = SizedBox(
-            width: isRow ? secondSize : constraints.maxWidth,
-            height: isRow ? constraints.maxHeight : secondSize,
-            child: secondary.isHomePage
-                ? Center(
-                    child: FilledButton(
-                      onPressed: _openOmnibox,
-                      child: const Text('Load page in Split Pane'),
-                    ),
-                  )
-                : GeckoViewport(slot: 'secondary', backgroundColor: bg),
-          );
-
-          return isRow
-              ? Row(children: [pane1, dividerBar, pane2])
-              : Column(children: [pane1, dividerBar, pane2]);
-        },
-      ),
-    );
-  }
-
   // --- Zen Glance Floating Modal Preview ---
 
   Widget _buildZenGlanceModal(
     BuildContext context,
     BrowserController ctrl,
+    GlanceOverlayState glance,
     Color bg,
+    double topInset,
+    double bottomInset,
   ) {
     final scheme = Theme.of(context).colorScheme;
     final spaceColor = Color(ctrl.activeSpace.colorValue);
@@ -904,9 +1144,9 @@ class _BrowserShellState extends State<BrowserShell> {
         color: Colors.black.withValues(alpha: 0.58),
         padding: EdgeInsets.fromLTRB(
           14,
-          MediaQuery.of(context).padding.top + 16,
+          topInset + 16,
           14,
-          MediaQuery.of(context).padding.bottom + 24,
+          bottomInset + 24,
         ),
         child: GestureDetector(
           onTap: () {},
@@ -921,12 +1161,12 @@ class _BrowserShellState extends State<BrowserShell> {
               boxShadow: [
                 BoxShadow(
                   color: Colors.black.withValues(alpha: 0.45),
-                  blurRadius: 32,
-                  offset: const Offset(0, 14),
+                  blurRadius: 28,
+                  offset: const Offset(0, 12),
                 ),
               ],
             ),
-            clipBehavior: Clip.antiAlias,
+            clipBehavior: Clip.hardEdge,
             child: Column(
               children: [
                 // Glance Slim Toolbar
@@ -941,9 +1181,9 @@ class _BrowserShellState extends State<BrowserShell> {
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          ctrl.glanceTitle.isNotEmpty
-                              ? ctrl.glanceTitle
-                              : ctrl.hostOf(ctrl.glanceUrl ?? ''),
+                          glance.title.isNotEmpty
+                              ? glance.title
+                              : ctrl.hostOf(glance.url),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -952,11 +1192,13 @@ class _BrowserShellState extends State<BrowserShell> {
                           ),
                         ),
                       ),
-                      if (ctrl.glanceLoading)
-                        const SizedBox(
-                          width: 14,
-                          height: 14,
-                          child: CircularProgressIndicator(strokeWidth: 2),
+                      if (glance.isLoading)
+                        const RepaintBoundary(
+                          child: SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
                         ),
                       const SizedBox(width: 6),
                       TextButton.icon(
@@ -1002,8 +1244,16 @@ class _BrowserShellState extends State<BrowserShell> {
               child: TextField(
                 controller: _findCtrl,
                 autofocus: true,
-                onChanged: (v) => ctrl.findInPage(v),
-                onSubmitted: (v) => ctrl.findInPage(v),
+                onChanged: (v) {
+                  _findDebounce?.cancel();
+                  _findDebounce = Timer(const Duration(milliseconds: 150), () {
+                    if (mounted) ctrl.findInPage(v);
+                  });
+                },
+                onSubmitted: (v) {
+                  _findDebounce?.cancel();
+                  ctrl.findInPage(v);
+                },
                 decoration: const InputDecoration(
                   hintText: 'Find in page...',
                   isDense: true,
@@ -1022,6 +1272,7 @@ class _BrowserShellState extends State<BrowserShell> {
             IconButton(
               icon: const Icon(Icons.close_rounded),
               onPressed: () {
+                _findDebounce?.cancel();
                 _findCtrl.clear();
                 ctrl.toggleFindBar(false);
               },
@@ -1119,10 +1370,10 @@ class _BrowserShellState extends State<BrowserShell> {
               ),
               if (!tab.isHomePage) ...[
                 const SizedBox(height: 12),
-                ListenableBuilder(
-                  listenable: ctrl,
-                  builder: (context, _) {
-                    final zoom = ctrl.currentSiteZoom;
+                ValueListenableBuilder<ActiveTabChromeState>(
+                  valueListenable: ctrl.activeTabChromeNotifier,
+                  builder: (context, chrome, _) {
+                    final zoom = chrome.zoomLevel;
                     final scheme = Theme.of(context).colorScheme;
                     return Container(
                       padding: const EdgeInsets.symmetric(
@@ -1379,8 +1630,9 @@ class _BrowserShellState extends State<BrowserShell> {
 
   void _showSplitTabPicker(BuildContext context) {
     final ctrl = widget.controller;
-    final candidates =
-        ctrl.allTabs.where((t) => t.id != ctrl.activeTabId && !t.isHomePage).toList();
+    final candidates = ctrl.allTabs
+        .where((t) => t.id != ctrl.activeTabId && !t.isHomePage)
+        .toList();
 
     ctrl.setEngineOverlayHidden(true);
     showModalBottomSheet<void>(
@@ -1662,6 +1914,103 @@ class _BrowserShellState extends State<BrowserShell> {
       ctrl.clearContextMenu();
       ctrl.setEngineOverlayHidden(false);
     });
+  }
+}
+
+class _CompactRevealPill extends StatelessWidget {
+  const _CompactRevealPill({
+    required this.controller,
+    required this.isDark,
+    required this.isCompactMode,
+    required this.onOpenOmnibox,
+  });
+
+  final BrowserController controller;
+  final bool isDark;
+  final bool isCompactMode;
+  final VoidCallback onOpenOmnibox;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<ActiveTabChromeState>(
+      valueListenable: controller.activeTabChromeNotifier,
+      builder: (_, chrome, _) {
+        final spaceColor = Color(chrome.spaceColorValue);
+        return GestureDetector(
+          onTap: () {
+            HapticFeedback.selectionClick();
+            if (isCompactMode) {
+              onOpenOmnibox();
+            } else {
+              controller.setBottomBarHidden(false);
+            }
+          },
+          onLongPress: () {
+            HapticFeedback.mediumImpact();
+            controller.toggleCompactMode();
+          },
+          child: GlassSurface(
+            borderRadius: BorderRadius.circular(22),
+            tintColor:
+                isDark ? const Color(0xF5151924) : const Color(0xF7111827),
+            borderColor: isDark
+                ? Colors.white.withValues(alpha: 0.24)
+                : Colors.white.withValues(alpha: 0.18),
+            padding: const EdgeInsets.symmetric(
+              horizontal: 14,
+              vertical: 8,
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (!chrome.isHomePage)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 7),
+                    child: SiteFavicon(
+                      url: chrome.url,
+                      faviconUrl: chrome.faviconUrl,
+                      fallbackText: chrome.monogram,
+                      accentColor: spaceColor,
+                      size: 16,
+                      borderRadius: 5,
+                    ),
+                  )
+                else
+                  Container(
+                    width: 7,
+                    height: 7,
+                    margin: const EdgeInsets.only(right: 7),
+                    decoration: BoxDecoration(
+                      color: spaceColor,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 190),
+                  child: Text(
+                    chrome.host,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.1,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 5),
+                const Icon(
+                  Icons.keyboard_arrow_up_rounded,
+                  size: 15,
+                  color: Colors.white70,
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 }
 

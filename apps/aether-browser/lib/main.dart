@@ -57,34 +57,32 @@ class _AetherBrowserAppState extends State<AetherBrowserApp> {
       builder: (context, themeCfg, _) {
         final accent = Color(themeCfg.accent);
         final isOled = themeCfg.themeMode == 'oled';
-        final resolvedMode = AetherTheme.resolveThemeMode(
-          _controller.settings.copyWith(themeMode: themeCfg.themeMode),
-        );
-        final platformBrightness =
-            WidgetsBinding.instance.platformDispatcher.platformBrightness;
-        final activeBrightness = resolvedMode == ThemeMode.light
-            ? Brightness.light
-            : resolvedMode == ThemeMode.dark
-                ? Brightness.dark
-                : platformBrightness;
+        final resolvedMode = switch (themeCfg.themeMode) {
+          'light' => ThemeMode.light,
+          'dark' || 'oled' => ThemeMode.dark,
+          _ => ThemeMode.system,
+        };
 
-        SystemChrome.setSystemUIOverlayStyle(
-          AetherTheme.overlayStyle(activeBrightness),
-        );
+        final ThemeData? lightTheme = resolvedMode != ThemeMode.dark
+            ? AetherTheme.buildTheme(
+                brightness: Brightness.light,
+                accent: accent,
+              )
+            : null;
+        final ThemeData? darkTheme = resolvedMode != ThemeMode.light
+            ? AetherTheme.buildTheme(
+                brightness: Brightness.dark,
+                accent: accent,
+                oled: isOled,
+              )
+            : null;
 
         return MaterialApp(
           title: 'Aether Browser',
           debugShowCheckedModeBanner: false,
           themeMode: resolvedMode,
-          theme: AetherTheme.buildTheme(
-            brightness: Brightness.light,
-            accent: accent,
-          ),
-          darkTheme: AetherTheme.buildTheme(
-            brightness: Brightness.dark,
-            accent: accent,
-            oled: isOled,
-          ),
+          theme: lightTheme ?? darkTheme,
+          darkTheme: darkTheme,
           home: BrowserShell(controller: _controller),
         );
       },

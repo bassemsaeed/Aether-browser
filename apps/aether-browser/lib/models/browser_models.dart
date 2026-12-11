@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 
 const String kHomeUrl = 'aether://home';
 
@@ -219,7 +220,7 @@ class TabFolder {
 }
 
 class BrowserTab {
-  const BrowserTab({
+  BrowserTab({
     required this.id,
     required this.spaceId,
     this.folderId,
@@ -273,14 +274,14 @@ class BrowserTab {
   final int lastActiveAt;
   final int sortOrder;
 
-  bool get isHomePage => url.isEmpty || url == kHomeUrl || url == 'about:blank';
+  late final bool isHomePage =
+      url.isEmpty || url == kHomeUrl || url == 'about:blank';
 
-  bool get isYouTube {
-    final h = Uri.tryParse(url)?.host.toLowerCase() ?? '';
-    return h == 'youtube.com' ||
-        h.endsWith('.youtube.com') ||
-        h == 'youtu.be';
-  }
+  late final String _parsedHost = _extractHost(url);
+
+  late final bool isYouTube = _parsedHost == 'youtube.com' ||
+      _parsedHost.endsWith('.youtube.com') ||
+      _parsedHost == 'youtu.be';
 
   String get displayTitle => customTitle.isNotEmpty ? customTitle : title;
 
@@ -290,18 +291,102 @@ class BrowserTab {
       pinnedUrl!.isNotEmpty &&
       pinnedUrl != url;
 
-  String get displayHost {
-    if (isHomePage) return 'Start Page';
-    final uri = Uri.tryParse(url);
-    if (uri == null || uri.host.isEmpty) return url;
-    return uri.host.startsWith('www.') ? uri.host.substring(4) : uri.host;
+  late final String displayHost = _computeDisplayHost();
+
+  late final String monogram = _computeMonogram();
+
+  late final String lowerDisplayTitle = displayTitle.toLowerCase();
+
+  late final String lowerUrl = url.toLowerCase();
+
+  static String _extractHost(String rawUrl) {
+    if (rawUrl.isEmpty || rawUrl == kHomeUrl || rawUrl == 'about:blank') {
+      return '';
+    }
+    return Uri.tryParse(rawUrl)?.host.toLowerCase() ?? '';
   }
 
-  String get monogram {
+  String _computeDisplayHost() {
+    if (isHomePage) return 'Start Page';
+    if (_parsedHost.isEmpty) return url;
+    return _parsedHost.startsWith('www.')
+        ? _parsedHost.substring(4)
+        : _parsedHost;
+  }
+
+  String _computeMonogram() {
     final src = isHomePage ? 'A' : displayTitle.trim();
     if (src.isEmpty) return 'W';
-    return src.characters.first.toUpperCase();
+    return String.fromCharCode(src.runes.first).toUpperCase();
   }
+
+  bool structuralEquals(BrowserTab other) {
+    if (identical(this, other)) return true;
+    return id == other.id &&
+        spaceId == other.spaceId &&
+        folderId == other.folderId &&
+        parentTabId == other.parentTabId &&
+        url == other.url &&
+        pinnedUrl == other.pinnedUrl &&
+        title == other.title &&
+        customTitle == other.customTitle &&
+        faviconUrl == other.faviconUrl &&
+        themeColorHex == other.themeColorHex &&
+        isEssential == other.isEssential &&
+        isPinned == other.isPinned &&
+        isPrivate == other.isPrivate &&
+        isSleeping == other.isSleeping &&
+        isDesktopMode == other.isDesktopMode &&
+        isReaderMode == other.isReaderMode &&
+        canGoBack == other.canGoBack &&
+        canGoForward == other.canGoForward &&
+        isLoading == other.isLoading &&
+        progress == other.progress &&
+        isSecure == other.isSecure &&
+        trackersBlocked == other.trackersBlocked &&
+        lastActiveAt == other.lastActiveAt &&
+        sortOrder == other.sortOrder &&
+        (identical(blockedDomains, other.blockedDomains) ||
+            listEquals(blockedDomains, other.blockedDomains));
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BrowserTab && structuralEquals(other));
+
+  @override
+  int get hashCode => Object.hash(
+        Object.hash(
+          id,
+          spaceId,
+          folderId,
+          parentTabId,
+          url,
+          pinnedUrl,
+          title,
+          customTitle,
+          faviconUrl,
+          themeColorHex,
+          isEssential,
+          isPinned,
+          isPrivate,
+        ),
+        Object.hash(
+          isSleeping,
+          isDesktopMode,
+          isReaderMode,
+          canGoBack,
+          canGoForward,
+          isLoading,
+          progress,
+          isSecure,
+          trackersBlocked,
+          lastActiveAt,
+          sortOrder,
+          Object.hashAll(blockedDomains),
+        ),
+      );
 
   BrowserTab copyWith({
     String? spaceId,
@@ -402,14 +487,6 @@ class BrowserTab {
       );
 }
 
-extension _StringCharExt on String {
-  Iterable<String> get characters sync* {
-    for (final r in runes) {
-      yield String.fromCharCode(r);
-    }
-  }
-}
-
 class SiteBoost {
   const SiteBoost({
     this.enabled = true,
@@ -496,7 +573,7 @@ class SpeedDialItem {
 }
 
 class BookmarkItem {
-  const BookmarkItem({
+  BookmarkItem({
     required this.id,
     required this.title,
     required this.url,
@@ -509,6 +586,9 @@ class BookmarkItem {
   final String url;
   final String folderName;
   final int createdAt;
+
+  late final String lowerTitle = title.toLowerCase();
+  late final String lowerUrl = url.toLowerCase();
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -528,7 +608,7 @@ class BookmarkItem {
 }
 
 class HistoryEntry {
-  const HistoryEntry({
+  HistoryEntry({
     required this.id,
     required this.title,
     required this.url,
@@ -541,6 +621,9 @@ class HistoryEntry {
   final String url;
   final int visitedAt;
   final int visitCount;
+
+  late final String lowerTitle = title.toLowerCase();
+  late final String lowerUrl = url.toLowerCase();
 
   HistoryEntry copyWith({String? title, int? visitedAt, int? visitCount}) =>
       HistoryEntry(
@@ -1015,3 +1098,284 @@ class BrowserSettings {
 
   String encode() => jsonEncode(toJson());
 }
+
+@immutable
+class ActiveTabChromeState {
+  const ActiveTabChromeState({
+    this.tabId = '',
+    this.url = kHomeUrl,
+    this.title = 'New Tab',
+    this.host = 'Start Page',
+    this.faviconUrl = '',
+    this.themeColorHex = '',
+    this.monogram = 'A',
+    this.isLoading = false,
+    this.isSecure = false,
+    this.canGoBack = false,
+    this.canGoForward = false,
+    this.isYouTube = false,
+    this.isReaderMode = false,
+    this.isHomePage = true,
+    this.isPrivate = false,
+    this.isSiteAllowlisted = false,
+    this.isForceDark = false,
+    this.zoomLevel = 100,
+    this.adBlockEnabled = true,
+    this.youtubeAppMode = true,
+    this.youtubeSpeed = 1.0,
+    this.youtubeLoop = false,
+    this.searchEngineName = 'Google',
+    this.spaceColorValue = 0xFF8C9EFF,
+    this.spaceIsPrivate = false,
+  });
+
+  final String tabId;
+  final String url;
+  final String title;
+  final String host;
+  final String faviconUrl;
+  final String themeColorHex;
+  final String monogram;
+  final bool isLoading;
+  final bool isSecure;
+  final bool canGoBack;
+  final bool canGoForward;
+  final bool isYouTube;
+  final bool isReaderMode;
+  final bool isHomePage;
+  final bool isPrivate;
+  final bool isSiteAllowlisted;
+  final bool isForceDark;
+  final int zoomLevel;
+  final bool adBlockEnabled;
+  final bool youtubeAppMode;
+  final double youtubeSpeed;
+  final bool youtubeLoop;
+  final String searchEngineName;
+  final int spaceColorValue;
+  final bool spaceIsPrivate;
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is ActiveTabChromeState &&
+        tabId == other.tabId &&
+        url == other.url &&
+        title == other.title &&
+        host == other.host &&
+        faviconUrl == other.faviconUrl &&
+        themeColorHex == other.themeColorHex &&
+        monogram == other.monogram &&
+        isLoading == other.isLoading &&
+        isSecure == other.isSecure &&
+        canGoBack == other.canGoBack &&
+        canGoForward == other.canGoForward &&
+        isYouTube == other.isYouTube &&
+        isReaderMode == other.isReaderMode &&
+        isHomePage == other.isHomePage &&
+        isPrivate == other.isPrivate &&
+        isSiteAllowlisted == other.isSiteAllowlisted &&
+        isForceDark == other.isForceDark &&
+        zoomLevel == other.zoomLevel &&
+        adBlockEnabled == other.adBlockEnabled &&
+        youtubeAppMode == other.youtubeAppMode &&
+        youtubeSpeed == other.youtubeSpeed &&
+        youtubeLoop == other.youtubeLoop &&
+        searchEngineName == other.searchEngineName &&
+        spaceColorValue == other.spaceColorValue &&
+        spaceIsPrivate == other.spaceIsPrivate;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        Object.hash(
+          tabId,
+          url,
+          title,
+          host,
+          faviconUrl,
+          themeColorHex,
+          monogram,
+          isLoading,
+          isSecure,
+          canGoBack,
+          canGoForward,
+          isYouTube,
+          isReaderMode,
+        ),
+        Object.hash(
+          isHomePage,
+          isPrivate,
+          isSiteAllowlisted,
+          isForceDark,
+          zoomLevel,
+          adBlockEnabled,
+          youtubeAppMode,
+          youtubeSpeed,
+          youtubeLoop,
+          searchEngineName,
+          spaceColorValue,
+          spaceIsPrivate,
+        ),
+      );
+}
+
+@immutable
+class LayoutModeState {
+  const LayoutModeState({
+    this.initialized = false,
+    this.isPipMode = false,
+    this.isFullscreen = false,
+    this.isSplitView = false,
+    this.splitHorizontal = false,
+    this.isSpaceLocked = false,
+    this.isFindBarOpen = false,
+    this.isHomePage = true,
+    this.isCompactMode = false,
+    this.autoHideBottomBar = false,
+    this.activeTabId = '',
+    this.secondaryTabId,
+    this.activeSpaceId = '',
+    this.activeSpaceColorValue = 0xFF8C9EFF,
+    this.showStatusStrip = false,
+    this.sidebarOnRight = false,
+    this.engineOverlayHidden = false,
+    this.zapperActive = false,
+    this.isPrivateSpace = false,
+  });
+
+  final bool initialized;
+  final bool isPipMode;
+  final bool isFullscreen;
+  final bool isSplitView;
+  final bool splitHorizontal;
+  final bool isSpaceLocked;
+  final bool isFindBarOpen;
+  final bool isHomePage;
+  final bool isCompactMode;
+  final bool autoHideBottomBar;
+  final String activeTabId;
+  final String? secondaryTabId;
+  final String activeSpaceId;
+  final int activeSpaceColorValue;
+  final bool showStatusStrip;
+  final bool sidebarOnRight;
+  final bool engineOverlayHidden;
+  final bool zapperActive;
+  final bool isPrivateSpace;
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is LayoutModeState &&
+        initialized == other.initialized &&
+        isPipMode == other.isPipMode &&
+        isFullscreen == other.isFullscreen &&
+        isSplitView == other.isSplitView &&
+        splitHorizontal == other.splitHorizontal &&
+        isSpaceLocked == other.isSpaceLocked &&
+        isFindBarOpen == other.isFindBarOpen &&
+        isHomePage == other.isHomePage &&
+        isCompactMode == other.isCompactMode &&
+        autoHideBottomBar == other.autoHideBottomBar &&
+        activeTabId == other.activeTabId &&
+        secondaryTabId == other.secondaryTabId &&
+        activeSpaceId == other.activeSpaceId &&
+        activeSpaceColorValue == other.activeSpaceColorValue &&
+        showStatusStrip == other.showStatusStrip &&
+        sidebarOnRight == other.sidebarOnRight &&
+        engineOverlayHidden == other.engineOverlayHidden &&
+        zapperActive == other.zapperActive &&
+        isPrivateSpace == other.isPrivateSpace;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        initialized,
+        isPipMode,
+        isFullscreen,
+        isSplitView,
+        splitHorizontal,
+        isSpaceLocked,
+        isFindBarOpen,
+        isHomePage,
+        isCompactMode,
+        autoHideBottomBar,
+        activeTabId,
+        secondaryTabId,
+        activeSpaceId,
+        activeSpaceColorValue,
+        showStatusStrip,
+        sidebarOnRight,
+        engineOverlayHidden,
+        zapperActive,
+        isPrivateSpace,
+      );
+}
+
+@immutable
+class GlanceOverlayState {
+  const GlanceOverlayState({
+    this.isOpen = false,
+    this.url = '',
+    this.title = '',
+    this.isLoading = false,
+    this.progress = 0,
+  });
+
+  final bool isOpen;
+  final String url;
+  final String title;
+  final bool isLoading;
+  final int progress;
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is GlanceOverlayState &&
+        isOpen == other.isOpen &&
+        url == other.url &&
+        title == other.title &&
+        isLoading == other.isLoading &&
+        progress == other.progress;
+  }
+
+  @override
+  int get hashCode => Object.hash(isOpen, url, title, isLoading, progress);
+}
+
+@immutable
+class BackgroundMediaState {
+  const BackgroundMediaState({
+    this.isPlaying = false,
+    this.tabId = '',
+    this.title = '',
+    this.artist = '',
+    this.isBackground = false,
+    this.isMuted = false,
+  });
+
+  final bool isPlaying;
+  final String tabId;
+  final String title;
+  final String artist;
+  final bool isBackground;
+  final bool isMuted;
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is BackgroundMediaState &&
+        isPlaying == other.isPlaying &&
+        tabId == other.tabId &&
+        title == other.title &&
+        artist == other.artist &&
+        isBackground == other.isBackground &&
+        isMuted == other.isMuted;
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(isPlaying, tabId, title, artist, isBackground, isMuted);
+}
+

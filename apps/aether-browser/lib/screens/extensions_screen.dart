@@ -84,7 +84,8 @@ class _ExtensionsScreenState extends State<ExtensionsScreen>
 
   Widget _buildInstalledTab(BuildContext context, BrowserController ctrl) {
     final scheme = Theme.of(context).colorScheme;
-    if (ctrl.extensions.isEmpty) {
+    final extensions = ctrl.extensions;
+    if (extensions.isEmpty) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(28),
@@ -131,10 +132,10 @@ class _ExtensionsScreenState extends State<ExtensionsScreen>
 
     return ListView.separated(
       padding: const EdgeInsets.all(14),
-      itemCount: ctrl.extensions.length,
+      itemCount: extensions.length,
       separatorBuilder: (_, _) => const SizedBox(height: 10),
       itemBuilder: (context, index) {
-        final ext = ctrl.extensions[index];
+        final ext = extensions[index];
         return Card(
           child: Padding(
             padding: const EdgeInsets.all(14),
@@ -372,13 +373,14 @@ class _ExtensionsScreenState extends State<ExtensionsScreen>
 
   Widget _buildUserscriptsTab(BuildContext context, BrowserController ctrl) {
     final scheme = Theme.of(context).colorScheme;
+    final userscripts = ctrl.userscripts;
     return Scaffold(
       body: ListView.separated(
         padding: const EdgeInsets.fromLTRB(14, 14, 14, 88),
-        itemCount: ctrl.userscripts.length,
+        itemCount: userscripts.length,
         separatorBuilder: (_, _) => const SizedBox(height: 10),
         itemBuilder: (context, index) {
-          final rule = ctrl.userscripts[index];
+          final rule = userscripts[index];
           return Card(
             child: ListTile(
               contentPadding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
@@ -491,7 +493,7 @@ class _ExtensionsScreenState extends State<ExtensionsScreen>
             16,
             16,
             16,
-            MediaQuery.of(ctx).viewInsets.bottom + 16,
+            MediaQuery.viewInsetsOf(ctx).bottom + 16,
           ),
           child: SingleChildScrollView(
             child: Column(

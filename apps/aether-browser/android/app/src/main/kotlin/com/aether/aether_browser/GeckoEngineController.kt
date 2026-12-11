@@ -1,9 +1,12 @@
 package com.aether.aether_browser
 
 import android.app.DownloadManager
+import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.database.Cursor
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
@@ -61,13 +64,41 @@ class GeckoEngineController(
         private const val TAG = "AetherGecko"
         private const val CORE_EXT_ID = "aether-core@aether.browser"
         private const val CORE_EXT_URI = "resource://android/assets/aether_core_ext/"
+        private const val PREFS_NAME = "aether_native_prefs"
+        private const val PREF_DOH_MODE = "doh_mode"
+        private const val PREF_DOH_URI = "doh_uri"
+        private const val BLOCKED_BATCH_INTERVAL_MS = 450L
+        private const val SLEEP_FLUSH_TIMEOUT_MS = 1500L
 
         @Volatile
         private var sharedRuntime: GeckoRuntime? = null
 
+        fun resolveDohConfig(mode: String, customUrl: String? = null): Pair<Int, String> {
+            return when (mode.lowercase()) {
+                "off" -> GeckoRuntimeSettings.TRR_MODE_OFF to ""
+                "quad9" -> GeckoRuntimeSettings.TRR_MODE_FIRST to "https://dns.quad9.net/dns-query"
+                "adguard" -> GeckoRuntimeSettings.TRR_MODE_FIRST to "https://dns.adguard-dns.com/dns-query"
+                "custom" -> {
+                    val uri = customUrl?.trim().orEmpty()
+                    if (uri.startsWith("https://")) {
+                        GeckoRuntimeSettings.TRR_MODE_FIRST to uri
+                    } else {
+                        GeckoRuntimeSettings.TRR_MODE_FIRST to "https://mozilla.cloudflare-dns.com/dns-query"
+                    }
+                }
+                else -> GeckoRuntimeSettings.TRR_MODE_FIRST to "https://mozilla.cloudflare-dns.com/dns-query"
+            }
+        }
+
         fun getOrCreateRuntime(context: Context): GeckoRuntime {
             return sharedRuntime ?: synchronized(this) {
                 sharedRuntime ?: run {
+                    val appCtx = context.applicationContext
+                    val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    val savedDohMode = prefs.getString(PREF_DOH_MODE, "cloudflare") ?: "cloudflare"
+                    val savedDohUri = prefs.getString(PREF_DOH_URI, "") ?: ""
+                    val (trrMode, trrUri) = resolveDohConfig(savedDohMode, savedDohUri)
+
                     val cbSettings = ContentBlocking.Settings.Builder()
                         .antiTracking(ContentBlocking.AntiTracking.STRICT)
                         .safeBrowsing(ContentBlocking.SafeBrowsing.DEFAULT)
@@ -91,19 +122,21 @@ class GeckoEngineController(
                         .largeKeepaliveFactor(3)
                         .allowInsecureConnections(GeckoRuntimeSettings.HTTPS_ONLY)
                         .preferredColorScheme(GeckoRuntimeSettings.COLOR_SCHEME_DARK)
+                        .debugLogging(BuildConfig.DEBUG)
                         .consoleOutput(false)
+                        .trustedRecursiveResolverMode(trrMode)
+
+                    if (trrUri.isNotEmpty()) {
+                        settingsBuilder.trustedRecursiveResolverUri(trrUri)
+                    }
 
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         settingsBuilder.appZygoteProcessEnabled(true)
                     }
 
-                    GeckoRuntime.create(context.applicationContext, settingsBuilder.build()).also { rt ->
+                    GeckoRuntime.create(appCtx, settingsBuilder.build()).also { rt ->
                         rt.settings.setFetchPriorityEnabled(true)
                         rt.settings.setParallelMarkingEnabled(true)
-                        // Preallocate content process while Start Page renders (eliminates cold-load lag!)
-                        try {
-                            rt.warmUp()
-                        } catch (_: Exception) {}
                         sharedRuntime = rt
                     }
                 }
@@ -119,16 +152,52 @@ class GeckoEngineController(
         var desktopMode: Boolean = false,
         var contextId: String? = null,
         var lastUrl: String = "",
-        var lastScrollY: Int = 0
+        var lastScrollY: Int = 0,
+        var lastActivatedAt: Long = System.currentTimeMillis(),
+        var lastCanGoBack: Boolean? = null,
+        var lastCanGoForward: Boolean? = null,
+        var pendingSleepClose: Runnable? = null,
+        var sleepClosingSession: GeckoSession? = null,
+        var hasDiskSavedState: Boolean = false
+    )
+
+    private data class PendingPrivacySettings(
+        val etpLevel: String,
+        val httpsOnly: Boolean,
+        val colorScheme: String?,
+        val darkPreferred: Boolean
+    )
+
+    private data class BlockedBatch(
+        var count: Int = 0,
+        val hosts: LinkedHashSet<String> = LinkedHashSet()
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
-    private val runtime: GeckoRuntime = getOrCreateRuntime(appContext)
+
+    @Volatile
+    private var runtimeInstance: GeckoRuntime? = null
+    @Volatile
+    private var runtimeWiringDone: Boolean = false
+    @Volatile
+    private var processObserverRegistered: Boolean = false
+    @Volatile
+    private var isDisposed: Boolean = false
+
     private val sessions = ConcurrentHashMap<String, ManagedSession>()
     private val geckoViews = ConcurrentHashMap<String, GeckoView>()
     private val extensionCache = ConcurrentHashMap<String, WebExtension>()
     private val extensionActions = ConcurrentHashMap<String, WebExtension.Action>()
+    private val inFlightSleepStates = ConcurrentHashMap<String, String>()
+    private val activeDownloads = ConcurrentHashMap<Long, String>()
+    private val pendingDownloadPolls = ConcurrentHashMap<Long, Runnable>()
+
+    private val sessionStateDir: File by lazy {
+        File(appContext.cacheDir, "session_states").apply {
+            if (!exists()) mkdirs()
+        }
+    }
 
     private val pendingInstallPrompts =
         ConcurrentHashMap<String, GeckoResult<WebExtension.PermissionPromptResponse>>()
@@ -138,16 +207,49 @@ class GeckoEngineController(
     private var activeTabId: String? = null
     private var splitTabId: String? = null
     private var glanceSession: ManagedSession? = null
+    private var activePopupSession: GeckoSession? = null
     private var eventSink: EventChannel.EventSink? = null
     private var coreExtensionPort: WebExtension.Port? = null
+    private var coreConfigSentOnPort: Boolean = false
     private var latestCoreConfig: JSONObject? = null
+    private var pendingPrivacySettings: PendingPrivacySettings? = null
+    private var pendingDohConfig: Pair<String, String?>? = null
     private var initialIntentUrl: String? = null
     private var isViewportVisible: Boolean = true
     private var viewportBgColor: Int = 0xFF0C0E14.toInt()
 
+    // Native scroll hysteresis state (emits only discrete chromeVisibility transitions)
+    private var autoHideChromeEnabled: Boolean = false
+    private var chromeHidden: Boolean = false
+    private var scrollDeltaAccum: Float = 0f
+
+    // 450ms coalesced tracker/ad block telemetry per tab
+    private val blockedBatches = HashMap<String, BlockedBatch>()
+    private var blockedFlushScheduled: Boolean = false
+    private val blockedFlushRunnable = Runnable { flushAllBlockedBatches() }
+
+    // DownloadManager completion receiver + foreground flag
+    @Volatile private var isAppInForeground: Boolean = true
+    private var downloadReceiverRegistered: Boolean = false
+    private val downloadCompleteReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != DownloadManager.ACTION_DOWNLOAD_COMPLETE) return
+            val dmId = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
+            if (dmId < 0L) return
+            cancelDownloadPoll(dmId)
+            val idStr = activeDownloads.remove(dmId) ?: return
+            if (isDisposed) return
+            ioExecutor.execute {
+                querySingleDownloadOffMain(dmId, idStr, scheduleNext = false)
+            }
+        }
+    }
+
     // Media & PiP state (YouTube Pro Background Play + Continuous PiP)
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private var audioFocusRequest: AudioFocusRequest? = null
+    @Volatile private var hasAudioFocus: Boolean = false
+    @Volatile private var audioFocusLostBySystem: Boolean = false
     private var activeMediaSession: MediaSession? = null
     private var activeMediaGeckoSession: GeckoSession? = null
     private var activeMediaTabId: String? = null
@@ -164,48 +266,288 @@ class GeckoEngineController(
     private var backgroundPlayEnabled: Boolean = true
     private var autoPipEnabled: Boolean = true
     @Volatile private var isInPipMode: Boolean = false
+    @Volatile private var preparingForPip: Boolean = false
     @Volatile private var wasPlayingBeforePip: Boolean = false
     @Volatile private var userPausedInPip: Boolean = false
+    @Volatile private var lastMediaPlayingAtMs: Long = 0L
+    @Volatile private var geckoPauseCompensated: Boolean = false
+    private var pipRecoveryAttempts: Int = 0
+    private var pipRecoveryRunnable: Runnable? = null
 
-    // Registered AFTER GeckoRuntime.create() so onPause() runs right after
-    // GeckoRuntime$LifecycleListener.onPause() — preventing GeckoThread.onPause()
-    // from freezing YouTube video decoding & network ~700ms after entering PiP!
+    private val pipPrepareTimeoutRunnable = Runnable {
+        if (!isInPipMode && preparingForPip) {
+            preparingForPip = false
+            postPipModeToExtension(active = false, preparing = false)
+        }
+    }
+
+    // Registered STRICTLY AFTER GeckoRuntime.create() so onPause() runs right after
+    // GeckoRuntime$LifecycleListener.onPause() (~700ms after Activity.onPause()) and
+    // balances GeckoThread.onPause() 1:1 without corrupting nsAppShell::sPauseCount.
     private val processLifecycleObserver = object : DefaultLifecycleObserver {
         override fun onPause(owner: LifecycleOwner) {
-            if (isInPipMode || (backgroundPlayEnabled && isMediaPlaying)) {
-                keepGeckoAliveForPip()
+            if (isDisposed) return
+            val keepForPip = isInPipMode || preparingForPip
+            val recentlyPlaying = isMediaPlaying ||
+                (!userPausedInPip && !audioFocusLostBySystem && (System.currentTimeMillis() - lastMediaPlayingAtMs < 4000L))
+            val keepForBgAudio = backgroundPlayEnabled && recentlyPlaying
+            if (keepForPip || keepForBgAudio) {
+                compensateGeckoRuntimePause()
             }
+        }
+
+        override fun onResume(owner: LifecycleOwner) {
+            geckoPauseCompensated = false
         }
     }
 
     init {
+        MediaPlaybackService.controlCallback = { cmd ->
+            runOnMain { handleMediaControl(cmd) }
+        }
+    }
+
+    private fun ensureRuntimeInitialized(warmUp: Boolean = false): GeckoRuntime {
+        val existing = runtimeInstance
+        if (existing != null && runtimeWiringDone) {
+            if (warmUp && !isDisposed) {
+                try { existing.warmUp() } catch (_: Exception) {}
+            }
+            return existing
+        }
+        val rt = existing ?: getOrCreateRuntime(appContext).also { runtimeInstance = it }
+        if (!runtimeWiringDone && !isDisposed) {
+            runtimeWiringDone = true
+            // Register ProcessLifecycleOwner observer strictly AFTER GeckoRuntime.create()
+            if (!processObserverRegistered) {
+                try {
+                    ProcessLifecycleOwner.get().lifecycle.addObserver(processLifecycleObserver)
+                    processObserverRegistered = true
+                } catch (_: Exception) {}
+            }
+            setupExtensionController(rt)
+            installCoreBuiltInExtension(rt)
+            applyPendingRuntimeSettings(rt)
+        }
+        if (warmUp && !isDisposed) {
+            try { rt.warmUp() } catch (_: Exception) {}
+        }
+        return rt
+    }
+
+    fun eagerInitForDeepLink() {
+        if (isDisposed) return
+        ensureRuntimeInitialized(warmUp = true)
+    }
+
+    fun schedulePostFirstFrameWarmUp() {
+        if (isDisposed) return
         mainHandler.post {
+            if (!isDisposed) {
+                ensureRuntimeInitialized(warmUp = true)
+            }
+        }
+    }
+
+    private fun applyPendingRuntimeSettings(rt: GeckoRuntime) {
+        pendingPrivacySettings?.let { p ->
+            pendingPrivacySettings = null
+            applyPrivacySettingsToRuntime(rt, p.etpLevel, p.httpsOnly, p.colorScheme, p.darkPreferred)
+        }
+        pendingDohConfig?.let { (mode, customUrl) ->
+            pendingDohConfig = null
+            applyDohToRuntime(rt, mode, customUrl)
+        }
+    }
+
+    fun onActivityResumed(inPip: Boolean) {
+        isAppInForeground = true
+        if (!inPip) {
+            mainHandler.removeCallbacks(pipPrepareTimeoutRunnable)
+            if (preparingForPip && !isInPipMode) {
+                preparingForPip = false
+                postPipModeToExtension(active = false, preparing = false)
+            }
+        }
+        // Resume progress checks for any downloads that were active before backgrounding
+        if (activeDownloads.isNotEmpty() && !isDisposed) {
+            for ((dmId, idStr) in activeDownloads) {
+                scheduleDownloadPoll(dmId, idStr, 250L)
+            }
+        }
+    }
+
+    fun onActivityPausedInPip() {
+        val now = System.currentTimeMillis()
+        val alreadyInPip = isInPipMode
+        isInPipMode = true
+        preparingForPip = false
+        mainHandler.removeCallbacks(pipPrepareTimeoutRunnable)
+        if (!wasPlayingBeforePip) {
+            wasPlayingBeforePip = isMediaPlaying || (now - lastMediaPlayingAtMs < 3500L)
+        }
+        val session = activeMediaGeckoSession ?: activeTabId?.let { sessions[it]?.session }
+        if (session != null) {
+            setSessionMediaKeepAlive(session, true)
             try {
-                ProcessLifecycleOwner.get().lifecycle.addObserver(processLifecycleObserver)
+                session.setActive(true)
+                session.setPriorityHint(GeckoSession.PRIORITY_HIGH)
             } catch (_: Exception) {}
         }
-        setupExtensionController()
-        installCoreBuiltInExtension()
-        MediaPlaybackService.controlCallback = { cmd ->
-            mainHandler.post { handleMediaControl(cmd) }
+        if (!alreadyInPip) {
+            postPipModeToExtension(active = true, preparing = false)
+        }
+    }
+
+    fun onActivityStopped(inPip: Boolean) {
+        if (!inPip) {
+            isAppInForeground = false
+        }
+    }
+
+    fun onTrimMemory(level: Int) {
+        if (isDisposed) return
+        // ComponentCallbacks2 uses two distinct numeric scales:
+        // running (5, 10, 15) and background LRU (20, 40, 60, 80).
+        // Match exact constants so TRIM_MEMORY_UI_HIDDEN (20) does not fall into RUNNING_CRITICAL (15).
+        val maxWarmToKeep = when (level) {
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+            ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> 0
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
+            ComponentCallbacks2.TRIM_MEMORY_MODERATE -> 1
+            ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN,
+            ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> 2
+            else -> if (level > ComponentCallbacks2.TRIM_MEMORY_COMPLETE) 0 else return
+        }
+        runOnMain {
+            if (isDisposed) return@runOnMain
+            val candidates = sessions.values
+                .filter { m ->
+                    val s = m.session
+                    s != null &&
+                        s.isOpen &&
+                        m.tabId != activeTabId &&
+                        m.tabId != splitTabId &&
+                        !(s === activeMediaGeckoSession && (isMediaPlaying || isInPipMode) && backgroundPlayEnabled)
+                }
+                .sortedBy { it.lastActivatedAt }
+
+            val toEvict = (candidates.size - maxWarmToKeep).coerceAtLeast(0)
+            for (i in 0 until toEvict) {
+                sleepTab(candidates[i].tabId)
+            }
+            // Also move any lingering in-heap savedState for sleeping tabs to disk cache
+            for (m in sessions.values) {
+                val st = m.savedState
+                if (m.session == null && st != null) {
+                    persistSessionStateToDisk(m.tabId, st)
+                    m.hasDiskSavedState = true
+                    m.savedState = null
+                }
+            }
         }
     }
 
     fun dispose() {
-        mainHandler.post {
+        isDisposed = true
+        // 1. Cancel all pending timers/runnables BEFORE posting any fallback main-thread cleanup
+        mainHandler.removeCallbacksAndMessages(null)
+        pipRecoveryRunnable = null
+        blockedFlushScheduled = false
+        blockedBatches.clear()
+        pendingDownloadPolls.clear()
+
+        // 2. Remove ProcessLifecycleOwner observer synchronously on main thread (or post after clear)
+        if (processObserverRegistered) {
+            processObserverRegistered = false
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                try {
+                    ProcessLifecycleOwner.get().lifecycle.removeObserver(processLifecycleObserver)
+                } catch (_: Exception) {}
+            } else {
+                mainHandler.post {
+                    try {
+                        ProcessLifecycleOwner.get().lifecycle.removeObserver(processLifecycleObserver)
+                    } catch (_: Exception) {}
+                }
+            }
+        }
+
+        // 3. Unregister DownloadManager completion BroadcastReceiver
+        unregisterDownloadReceiver()
+        activeDownloads.clear()
+
+        // 4. Close extension popup and Glance sessions
+        closeExtensionPopupSession()
+        closeGlance()
+
+        // 5. Release all GeckoViews and close all open GeckoSessions
+        for (view in geckoViews.values) {
+            try { view.releaseSession() } catch (_: Exception) {}
+        }
+        geckoViews.clear()
+        for (managed in sessions.values) {
+            managed.pendingSleepClose = null
+            val closingSleep = managed.sleepClosingSession
+            managed.sleepClosingSession = null
+            if (closingSleep != null) {
+                try {
+                    if (closingSleep.isOpen) closingSleep.close()
+                } catch (_: Exception) {}
+            }
+            val s = managed.session
+            managed.session = null
+            managed.savedState = null
+            if (s != null) {
+                try {
+                    s.sessionPictureInPicture.setKeepActive(false)
+                    if (s.isOpen) s.close()
+                } catch (_: Exception) {}
+            }
+        }
+        sessions.clear()
+
+        // 6. Complete & clear pending prompts so GeckoResults don't hang/leak
+        for ((_, res) in pendingInstallPrompts) {
             try {
-                ProcessLifecycleOwner.get().lifecycle.removeObserver(processLifecycleObserver)
+                res.complete(WebExtension.PermissionPromptResponse(false, false, false))
             } catch (_: Exception) {}
         }
+        pendingInstallPrompts.clear()
+        for ((_, pair) in pendingJsPrompts) {
+            try {
+                pair.second.complete(pair.first.dismiss())
+            } catch (_: Exception) {}
+        }
+        pendingJsPrompts.clear()
+
+        // 7. Release audio focus, service callbacks, port & IO executor
+        activeMediaSession = null
+        activeMediaGeckoSession = null
+        activeMediaTabId = null
+        isMediaPlaying = false
         abandonMediaAudioFocus()
         MediaPlaybackService.controlCallback = null
+        coreExtensionPort = null
+        coreConfigSentOnPort = false
         pipHost = null
         eventSink = null
-        mainHandler.removeCallbacksAndMessages(null)
+        try {
+            ioExecutor.shutdownNow()
+        } catch (_: Exception) {}
     }
 
-    private fun requestMediaAudioFocus() {
+    private fun setSessionMediaKeepAlive(session: GeckoSession?, keepAlive: Boolean) {
+        if (session == null) return
+        try {
+            session.settings.suspendMediaWhenInactive = !keepAlive
+            session.sessionPictureInPicture.setKeepActive(keepAlive)
+        } catch (_: Exception) {}
+    }
+
+    private fun requestMediaAudioFocus(force: Boolean = false) {
         val am = audioManager ?: return
+        if (hasAudioFocus && !force) return
         try {
             if (audioFocusRequest == null) {
                 val attrs = AudioAttributes.Builder()
@@ -218,83 +560,178 @@ class GeckoEngineController(
                     .setOnAudioFocusChangeListener { change ->
                         when (change) {
                             AudioManager.AUDIOFOCUS_LOSS -> {
+                                hasAudioFocus = false
+                                audioFocusLostBySystem = true
+                                cancelPipPlaybackRecovery()
                                 activeMediaSession?.notifySystemAudioFocusChange(
                                     MediaSession.SYSTEM_AUDIO_FOCUS_PERMANENT_LOSS
                                 )
                             }
                             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                                hasAudioFocus = false
+                                audioFocusLostBySystem = true
+                                cancelPipPlaybackRecovery()
                                 activeMediaSession?.notifySystemAudioFocusChange(
                                     MediaSession.SYSTEM_AUDIO_FOCUS_TRANSIENT_LOSS
                                 )
                             }
                             AudioManager.AUDIOFOCUS_GAIN -> {
+                                hasAudioFocus = true
+                                audioFocusLostBySystem = false
                                 activeMediaSession?.notifySystemAudioFocusChange(
                                     MediaSession.SYSTEM_AUDIO_FOCUS_GAIN
                                 )
+                                if (isInPipMode && !userPausedInPip && !isMediaPlaying) {
+                                    activeMediaSession?.play()
+                                    postYoutubeCmd("ensurePlay")
+                                }
                             }
                         }
                     }
                     .build()
             }
-            audioFocusRequest?.let { am.requestAudioFocus(it) }
-            activeMediaSession?.notifySystemAudioFocusChange(MediaSession.SYSTEM_AUDIO_FOCUS_GAIN)
+            val res = audioFocusRequest?.let { am.requestAudioFocus(it) }
+            if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                hasAudioFocus = true
+                audioFocusLostBySystem = false
+                activeMediaSession?.notifySystemAudioFocusChange(MediaSession.SYSTEM_AUDIO_FOCUS_GAIN)
+            }
         } catch (_: Exception) {}
     }
 
     private fun abandonMediaAudioFocus() {
+        hasAudioFocus = false
+        audioFocusLostBySystem = false
         try {
             audioFocusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
         } catch (_: Exception) {}
     }
 
     /**
-     * Counteracts GeckoRuntime$LifecycleListener.onPause() when entering Android PiP
-     * or playing background media so GeckoThread & GeckoNetworkManager stay running.
+     * Balances GeckoRuntime$LifecycleListener.onPause() 1:1 when entering Android PiP
+     * or playing background media, while demoting all non-media background tabs.
      */
-    fun keepGeckoAliveForPip() {
-        if (!isInPipMode && !(backgroundPlayEnabled && isMediaPlaying)) return
-        try {
-            GeckoNetworkManager.getInstance().start(appContext)
-            GeckoThread.onResume()
-        } catch (_: Exception) {}
-
-        val session = activeMediaGeckoSession ?: activeTabId?.let { sessions[it]?.session }
-        session?.let { s ->
+    private fun compensateGeckoRuntimePause() {
+        if (!geckoPauseCompensated) {
+            geckoPauseCompensated = true
             try {
-                s.sessionPictureInPicture.setKeepActive(true)
-                s.setActive(true)
-                s.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+                GeckoNetworkManager.getInstance().start(appContext)
+                GeckoThread.onResume()
             } catch (_: Exception) {}
         }
 
-        if (!userPausedInPip) {
-            requestMediaAudioFocus()
-            if (isInPipMode && !isMediaPlaying) {
-                activeMediaSession?.play()
-                postYoutubeCmd("ensurePlay")
+        val mediaSessionObj = activeMediaGeckoSession ?: activeTabId?.let { sessions[it]?.session }
+        // Demote all non-media sessions so background tabs don't keep decoders or timers awake
+        for (managed in sessions.values) {
+            val s = managed.session ?: continue
+            if (s !== mediaSessionObj && s.isOpen) {
+                try {
+                    s.settings.suspendMediaWhenInactive = true
+                    s.setActive(false)
+                    s.setFocused(false)
+                    s.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
+                } catch (_: Exception) {}
             }
+        }
+
+        if (mediaSessionObj != null) {
+            setSessionMediaKeepAlive(mediaSessionObj, true)
+            try {
+                mediaSessionObj.setActive(true)
+                mediaSessionObj.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+            } catch (_: Exception) {}
+        }
+
+        if (isInPipMode && !userPausedInPip && !audioFocusLostBySystem && !isMediaPlaying && wasPlayingBeforePip) {
+            schedulePipPlaybackRecovery(80L)
         }
     }
 
+    private fun cancelPipPlaybackRecovery() {
+        pipRecoveryRunnable?.let { mainHandler.removeCallbacks(it) }
+        pipRecoveryRunnable = null
+    }
+
+    private fun schedulePipPlaybackRecovery(delayMs: Long) {
+        if (isDisposed || userPausedInPip || audioFocusLostBySystem || pipRecoveryAttempts >= 3) return
+        cancelPipPlaybackRecovery()
+        val runnable = Runnable {
+            pipRecoveryRunnable = null
+            if (isDisposed || (!isInPipMode && !preparingForPip) || userPausedInPip || audioFocusLostBySystem || isMediaPlaying) {
+                return@Runnable
+            }
+            pipRecoveryAttempts++
+            val session = activeMediaGeckoSession ?: activeTabId?.let { sessions[it]?.session }
+            if (session != null) {
+                setSessionMediaKeepAlive(session, true)
+                try {
+                    session.setActive(true)
+                    session.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+                } catch (_: Exception) {}
+            }
+            if (!hasAudioFocus) {
+                requestMediaAudioFocus(force = false)
+            }
+            activeMediaSession?.play()
+            postYoutubeCmd("ensurePlay")
+        }
+        pipRecoveryRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
+    }
+
     fun shouldAutoEnterPip(): Boolean {
-        if (!autoPipEnabled || !isMediaPlaying) return false
+        if (!autoPipEnabled) return false
+        val recentlyPlaying = isMediaPlaying || (System.currentTimeMillis() - lastMediaPlayingAtMs < 1500L)
+        if (!recentlyPlaying) return false
         val currentUrl = activeTabId?.let { sessions[it]?.lastUrl } ?: ""
         return currentUrl.contains("youtube.com", ignoreCase = true) ||
             currentUrl.contains("youtu.be", ignoreCase = true) ||
             activeMediaSession != null
     }
 
+    private fun postPipModeToExtension(active: Boolean, preparing: Boolean = false) {
+        val port = coreExtensionPort ?: return
+        val msg = JSONObject().apply {
+            put("type", "pipMode")
+            put("active", active)
+            put("preparing", preparing)
+        }
+        try {
+            port.postMessage(msg)
+        } catch (_: Exception) {}
+    }
+
     fun prepareForPip() {
-        wasPlayingBeforePip = isMediaPlaying || activeMediaSession != null
+        val now = System.currentTimeMillis()
+        wasPlayingBeforePip = isMediaPlaying || (now - lastMediaPlayingAtMs < 3500L)
+        preparingForPip = true
         userPausedInPip = false
+        pipRecoveryAttempts = 0
+        mainHandler.removeCallbacks(pipPrepareTimeoutRunnable)
+        // Safety timeout in case OS does not actually transition into PiP (e.g., screen lock)
+        mainHandler.postDelayed(pipPrepareTimeoutRunnable, 1200L)
+
         val session = activeMediaGeckoSession ?: activeTabId?.let { sessions[it]?.session }
-        session?.let { s ->
+        if (session != null) {
+            setSessionMediaKeepAlive(session, true)
             try {
-                s.sessionPictureInPicture.setKeepActive(true)
-                s.setActive(true)
+                session.setActive(true)
+                session.setPriorityHint(GeckoSession.PRIORITY_HIGH)
             } catch (_: Exception) {}
         }
-        requestMediaAudioFocus()
+        if (wasPlayingBeforePip) {
+            requestMediaAudioFocus(force = false)
+        }
+        // Pre-arm youtube_enhance.js BEFORE Android onPause/resize fires!
+        postPipModeToExtension(active = true, preparing = true)
+    }
+
+    fun cancelPrepareForPip() {
+        mainHandler.removeCallbacks(pipPrepareTimeoutRunnable)
+        if (!isInPipMode && preparingForPip) {
+            preparingForPip = false
+            postPipModeToExtension(active = false, preparing = false)
+        }
     }
 
     private fun postYoutubeCmd(cmd: String, value: Any? = null, seconds: Int? = null) {
@@ -310,44 +747,69 @@ class GeckoEngineController(
         } catch (_: Exception) {}
     }
 
-    fun onPipModeChanged(isInPip: Boolean) {
+    fun onPipModeChanged(isInPip: Boolean, isActivityStarted: Boolean = true) {
+        mainHandler.removeCallbacks(pipPrepareTimeoutRunnable)
+        cancelPipPlaybackRecovery()
         isInPipMode = isInPip
+        preparingForPip = false
         emitEvent(mapOf("type" to "pipChanged", "active" to isInPip))
-        val msg = JSONObject().apply {
-            put("type", "pipMode")
-            put("active", isInPip)
-        }
-        coreExtensionPort?.postMessage(msg)
+        postPipModeToExtension(active = isInPip, preparing = false)
 
         val session = activeMediaGeckoSession ?: activeTabId?.let { sessions[it]?.session }
         if (isInPip) {
+            val shouldResume = wasPlayingBeforePip ||
+                isMediaPlaying ||
+                (System.currentTimeMillis() - lastMediaPlayingAtMs < 3500L)
+            wasPlayingBeforePip = shouldResume
             userPausedInPip = false
-            val shouldResume = wasPlayingBeforePip || isMediaPlaying
-            keepGeckoAliveForPip()
-            if (shouldResume) {
-                // Covers both immediate PiP entry AND AndroidX ProcessLifecycleOwner's 700ms pause timer!
-                for (delayMs in longArrayOf(120L, 420L, 820L, 1250L)) {
-                    mainHandler.postDelayed({
-                        if (isInPipMode && !userPausedInPip) {
-                            keepGeckoAliveForPip()
-                            if (!isMediaPlaying) {
-                                activeMediaSession?.play()
-                                postYoutubeCmd("ensurePlay")
-                            }
-                        }
-                    }, delayMs)
+            pipRecoveryAttempts = 0
+
+            // Demote non-media sessions and keep ONLY the PiP session alive
+            for (managed in sessions.values) {
+                val s = managed.session ?: continue
+                if (s !== session && s.isOpen) {
+                    try {
+                        s.settings.suspendMediaWhenInactive = true
+                        s.setActive(false)
+                        s.setFocused(false)
+                        s.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
+                    } catch (_: Exception) {}
+                }
+            }
+            if (session != null) {
+                setSessionMediaKeepAlive(session, true)
+                try {
+                    session.setActive(true)
+                    session.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+                } catch (_: Exception) {}
+            }
+            if (shouldResume && !audioFocusLostBySystem) {
+                requestMediaAudioFocus(force = false)
+                if (!isMediaPlaying) {
+                    schedulePipPlaybackRecovery(120L)
                 }
             }
         } else {
             userPausedInPip = false
             wasPlayingBeforePip = false
-            session?.let { s ->
+            pipRecoveryAttempts = 0
+            if (session != null) {
                 try {
-                    if (!isMediaPlaying || !backgroundPlayEnabled) {
-                        s.sessionPictureInPicture.setKeepActive(false)
+                    if (isActivityStarted) {
+                        if (!isMediaPlaying || (!backgroundPlayEnabled && !autoPipEnabled)) {
+                            setSessionMediaKeepAlive(session, false)
+                        }
+                        session.setActive(true)
+                        session.setFocused(true)
+                        session.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+                    } else {
+                        // PiP was dismissed while app is backgrounded
+                        if (!backgroundPlayEnabled || !isMediaPlaying) {
+                            setSessionMediaKeepAlive(session, false)
+                            session.setActive(false)
+                            session.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
+                        }
                     }
-                    s.setActive(true)
-                    s.setFocused(true)
                 } catch (_: Exception) {}
             }
         }
@@ -355,6 +817,7 @@ class GeckoEngineController(
 
     fun handleMediaControl(cmd: String) {
         val ms = activeMediaSession
+        val session = activeMediaGeckoSession ?: activeTabId?.let { sessions[it]?.session }
         val activeUrl = (activeMediaTabId?.let { sessions[it]?.lastUrl }
             ?: activeTabId?.let { sessions[it]?.lastUrl }
             ?: "")
@@ -365,25 +828,44 @@ class GeckoEngineController(
             "togglePlayPause" -> {
                 if (isMediaPlaying) {
                     userPausedInPip = true
-                    ms?.pause()
+                    cancelPipPlaybackRecovery()
+                    // Notify youtube_enhance.js BEFORE ms.pause() so userExplicitlyPaused is armed first
                     if (isYouTube) postYoutubeCmd("pause")
+                    ms?.pause()
                 } else {
                     userPausedInPip = false
-                    requestMediaAudioFocus()
+                    audioFocusLostBySystem = false
+                    pipRecoveryAttempts = 0
+                    if (isInPipMode || backgroundPlayEnabled || autoPipEnabled) {
+                        setSessionMediaKeepAlive(session, true)
+                    }
+                    requestMediaAudioFocus(force = false)
                     ms?.play()
                     if (isYouTube) postYoutubeCmd("play")
                 }
             }
             "play" -> {
                 userPausedInPip = false
-                requestMediaAudioFocus()
+                audioFocusLostBySystem = false
+                pipRecoveryAttempts = 0
+                if (isInPipMode || backgroundPlayEnabled || autoPipEnabled) {
+                    setSessionMediaKeepAlive(session, true)
+                }
+                requestMediaAudioFocus(force = false)
                 ms?.play()
                 if (isYouTube) postYoutubeCmd("play")
             }
             "pause" -> {
                 userPausedInPip = true
-                ms?.pause()
+                cancelPipPlaybackRecovery()
                 if (isYouTube) postYoutubeCmd("pause")
+                ms?.pause()
+            }
+            "idleCleanup" -> {
+                if (!isMediaPlaying && !isInPipMode) {
+                    setSessionMediaKeepAlive(activeMediaGeckoSession, false)
+                    abandonMediaAudioFocus()
+                }
             }
             "toggleMute" -> {
                 val nextMuted = !isMediaMuted
@@ -416,9 +898,10 @@ class GeckoEngineController(
             }
             "stop" -> {
                 userPausedInPip = true
-                ms?.pause()
+                cancelPipPlaybackRecovery()
                 if (isYouTube) postYoutubeCmd("pause")
-                activeMediaGeckoSession?.sessionPictureInPicture?.setKeepActive(false)
+                ms?.pause()
+                setSessionMediaKeepAlive(activeMediaGeckoSession, false)
                 isMediaPlaying = false
                 isMediaMuted = false
                 abandonMediaAudioFocus()
@@ -444,7 +927,8 @@ class GeckoEngineController(
     }
 
     fun attachGeckoView(slot: String, view: GeckoView) {
-        mainHandler.post {
+        runOnMain {
+            if (isDisposed) return@runOnMain
             // Release any previous GeckoView occupying this slot BEFORE reassigning
             // so GeckoDisplay never throws IllegalStateException on PiP/Split transitions.
             val prevView = geckoViews[slot]
@@ -452,7 +936,10 @@ class GeckoEngineController(
                 prevView.releaseSession()
             }
             view.setBackgroundColor(viewportBgColor)
-            view.coverUntilFirstPaint(viewportBgColor)
+            // Only coverUntilFirstPaint on fresh view attach — never blank an already-painted view!
+            if (prevView !== view) {
+                view.coverUntilFirstPaint(viewportBgColor)
+            }
             geckoViews[slot] = view
             if (slot == "primary" || slot == "secondary") {
                 view.visibility = if (isViewportVisible) View.VISIBLE else View.INVISIBLE
@@ -472,7 +959,7 @@ class GeckoEngineController(
     }
 
     fun detachGeckoView(slot: String, view: GeckoView) {
-        mainHandler.post {
+        runOnMain {
             if (geckoViews[slot] === view) {
                 view.releaseSession()
                 geckoViews.remove(slot)
@@ -482,6 +969,13 @@ class GeckoEngineController(
 
     private fun attachSessionToSlot(slot: String, session: GeckoSession) {
         val view = geckoViews[slot] ?: return
+        if (slot == "primary" && activePopupSession != null && activePopupSession !== session) {
+            val oldPopup = activePopupSession
+            activePopupSession = null
+            try {
+                if (oldPopup != null && oldPopup.isOpen) oldPopup.close()
+            } catch (_: Exception) {}
+        }
         if (view.session === session) return
         for ((otherSlot, otherView) in geckoViews) {
             if (otherSlot != slot && otherView.session === session) {
@@ -494,32 +988,51 @@ class GeckoEngineController(
         session.setFocused(slot == "primary" || slot == "glance")
         session.setPriorityHint(GeckoSession.PRIORITY_HIGH)
         if (slot == "primary") {
-            runtime.webExtensionController.setTabActive(session, true)
+            runtimeInstance?.webExtensionController?.setTabActive(session, true)
+        }
+    }
+
+    private inline fun runOnMain(crossinline block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post { block() }
         }
     }
 
     private fun emitEvent(payload: Map<String, Any?>) {
-        mainHandler.post {
+        if (isDisposed) return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
             try {
                 eventSink?.success(payload)
             } catch (e: Exception) {
                 Log.w(TAG, "emitEvent failed: ${e.message}")
+            }
+        } else {
+            mainHandler.post {
+                if (isDisposed) return@post
+                try {
+                    eventSink?.success(payload)
+                } catch (e: Exception) {
+                    Log.w(TAG, "emitEvent failed: ${e.message}")
+                }
             }
         }
     }
 
     // --- Built-in First-Party Extension (uBlock-class Blocker, Zapper, Boosts, Force Dark, Reader) ---
 
-    private fun installCoreBuiltInExtension() {
-        runtime.webExtensionController
+    private fun installCoreBuiltInExtension(rt: GeckoRuntime) {
+        rt.webExtensionController
             .ensureBuiltIn(CORE_EXT_URI, CORE_EXT_ID)
             .accept(
                 { ext ->
-                    if (ext != null) {
+                    if (ext != null && !isDisposed) {
                         ext.setMessageDelegate(
                             object : WebExtension.MessageDelegate {
                                 override fun onConnect(port: WebExtension.Port) {
                                     coreExtensionPort = port
+                                    coreConfigSentOnPort = false
                                     port.setDelegate(object : WebExtension.PortDelegate {
                                         override fun onPortMessage(
                                             message: Any,
@@ -531,11 +1044,18 @@ class GeckoEngineController(
                                         override fun onDisconnect(port: WebExtension.Port) {
                                             if (coreExtensionPort === port) {
                                                 coreExtensionPort = null
+                                                coreConfigSentOnPort = false
                                             }
                                         }
                                     })
                                     latestCoreConfig?.let { cfg ->
-                                        port.postMessage(cfg)
+                                        try {
+                                            port.postMessage(cfg)
+                                            coreConfigSentOnPort = true
+                                        } catch (_: Exception) {}
+                                    }
+                                    if (isInPipMode || preparingForPip) {
+                                        postPipModeToExtension(active = true, preparing = !isInPipMode)
                                     }
                                 }
                             },
@@ -553,18 +1073,35 @@ class GeckoEngineController(
         if (message !is JSONObject) return
         when (message.optString("type")) {
             "ready" -> {
-                latestCoreConfig?.let { coreExtensionPort?.postMessage(it) }
+                // Only push latestCoreConfig if onConnect didn't already send it (avoids 2x startup push)
+                if (!coreConfigSentOnPort) {
+                    latestCoreConfig?.let { cfg ->
+                        try {
+                            coreExtensionPort?.postMessage(cfg)
+                            coreConfigSentOnPort = true
+                        } catch (_: Exception) {}
+                    }
+                }
             }
             "adBlocked" -> {
                 val blockedHost = message.optString("host")
                 if (blockedHost.isNotEmpty()) {
-                    emitEvent(
-                        mapOf(
-                            "type" to "contentBlocked",
-                            "tabId" to (activeTabId ?: ""),
-                            "uri" to "https://$blockedHost/"
-                        )
-                    )
+                    recordBlockedContent(activeTabId ?: "", blockedHost, 1)
+                }
+            }
+            "adBlockedBatch" -> {
+                val count = message.optInt("count", 0)
+                val hostsArr = message.optJSONArray("hosts")
+                val hosts = ArrayList<String>()
+                if (hostsArr != null) {
+                    for (i in 0 until hostsArr.length()) {
+                        val h = hostsArr.optString(i)
+                        if (h.isNotEmpty()) hosts.add(h)
+                    }
+                }
+                val effectiveCount = if (count > 0) count else hosts.size
+                if (effectiveCount > 0) {
+                    recordBlockedBatch(activeTabId ?: "", effectiveCount, hosts)
                 }
             }
             "elementZapped" -> {
@@ -605,10 +1142,97 @@ class GeckoEngineController(
         }
     }
 
+    private fun extractHost(hostOrUri: String): String {
+        val trimmed = hostOrUri.trim()
+        if (trimmed.isEmpty()) return ""
+        val schemeIdx = trimmed.indexOf("://")
+        val rawHost = if (schemeIdx >= 0) {
+            val start = schemeIdx + 3
+            val slash = trimmed.indexOf('/', start)
+            val end = if (slash >= 0) slash else trimmed.length
+            val hostPort = trimmed.substring(start, end)
+            val colon = hostPort.indexOf(':')
+            if (colon >= 0) hostPort.substring(0, colon) else hostPort
+        } else {
+            trimmed
+        }
+        return rawHost.lowercase().removePrefix("www.")
+    }
+
+    private fun recordBlockedContent(tabId: String, hostOrUri: String, count: Int = 1) {
+        if (isDisposed || tabId.isEmpty() || count <= 0) return
+        runOnMain {
+            val batch = blockedBatches.getOrPut(tabId) { BlockedBatch() }
+            batch.count += count
+            val host = extractHost(hostOrUri)
+            if (host.isNotEmpty() && batch.hosts.size < 30) {
+                batch.hosts.add(host)
+            }
+            scheduleBlockedFlush()
+        }
+    }
+
+    private fun recordBlockedBatch(tabId: String, count: Int, hosts: List<String>) {
+        if (isDisposed || tabId.isEmpty() || count <= 0) return
+        runOnMain {
+            val batch = blockedBatches.getOrPut(tabId) { BlockedBatch() }
+            batch.count += count
+            for (h in hosts) {
+                if (batch.hosts.size >= 30) break
+                val clean = extractHost(h)
+                if (clean.isNotEmpty()) batch.hosts.add(clean)
+            }
+            scheduleBlockedFlush()
+        }
+    }
+
+    private fun scheduleBlockedFlush() {
+        if (!blockedFlushScheduled && !isDisposed) {
+            blockedFlushScheduled = true
+            mainHandler.postDelayed(blockedFlushRunnable, BLOCKED_BATCH_INTERVAL_MS)
+        }
+    }
+
+    private fun flushBlockedBatchForTab(tabId: String) {
+        val batch = blockedBatches.remove(tabId) ?: return
+        if (batch.count > 0) {
+            emitEvent(
+                mapOf(
+                    "type" to "contentBlockedBatch",
+                    "tabId" to tabId,
+                    "count" to batch.count,
+                    "hosts" to ArrayList(batch.hosts)
+                )
+            )
+        }
+        if (blockedBatches.isEmpty() && blockedFlushScheduled) {
+            blockedFlushScheduled = false
+            mainHandler.removeCallbacks(blockedFlushRunnable)
+        }
+    }
+
+    private fun flushAllBlockedBatches() {
+        blockedFlushScheduled = false
+        if (blockedBatches.isEmpty() || isDisposed) return
+        val snapshot = ArrayList(blockedBatches.entries)
+        blockedBatches.clear()
+        for ((tabId, batch) in snapshot) {
+            if (batch.count <= 0) continue
+            emitEvent(
+                mapOf(
+                    "type" to "contentBlockedBatch",
+                    "tabId" to tabId,
+                    "count" to batch.count,
+                    "hosts" to ArrayList(batch.hosts)
+                )
+            )
+        }
+    }
+
     // --- Real Firefox WebExtensions Controller ---
 
-    private fun setupExtensionController() {
-        val controller = runtime.webExtensionController
+    private fun setupExtensionController(rt: GeckoRuntime) {
+        val controller = rt.webExtensionController
         controller.setPromptDelegate(object : WebExtensionController.PromptDelegate {
             override fun onInstallPromptRequest(
                 extension: WebExtension,
@@ -671,6 +1295,25 @@ class GeckoEngineController(
         })
     }
 
+    private fun closeExtensionPopupSession() {
+        val popup = activePopupSession ?: return
+        activePopupSession = null
+        val primaryView = geckoViews["primary"]
+        if (primaryView != null && primaryView.session === popup) {
+            primaryView.releaseSession()
+            if (!isDisposed) {
+                activeTabId?.let { id ->
+                    sessions[id]?.session?.let { s ->
+                        if (s.isOpen) attachSessionToSlot("primary", s)
+                    }
+                }
+            }
+        }
+        try {
+            if (popup.isOpen) popup.close()
+        } catch (_: Exception) {}
+    }
+
     private fun registerExtensionDelegates(ext: WebExtension) {
         if (ext.isBuiltIn || ext.id == CORE_EXT_ID) return
         extensionCache[ext.id] = ext
@@ -695,8 +1338,22 @@ class GeckoEngineController(
                 extension: WebExtension,
                 action: WebExtension.Action
             ): GeckoResult<GeckoSession> {
+                closeExtensionPopupSession()
+                val rt = ensureRuntimeInitialized()
                 val popupSession = GeckoSession()
-                popupSession.open(runtime)
+                popupSession.contentDelegate = object : GeckoSession.ContentDelegate {
+                    override fun onCloseRequest(session: GeckoSession) {
+                        if (activePopupSession === session) {
+                            closeExtensionPopupSession()
+                        } else {
+                            try {
+                                if (session.isOpen) session.close()
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
+                popupSession.open(rt)
+                activePopupSession = popupSession
                 attachSessionToSlot("primary", popupSession)
                 return GeckoResult.fromValue(popupSession)
             }
@@ -705,15 +1362,415 @@ class GeckoEngineController(
                 extension: WebExtension,
                 action: WebExtension.Action
             ): GeckoResult<GeckoSession> {
+                if (activePopupSession != null) {
+                    closeExtensionPopupSession()
+                    return GeckoResult.fromValue(null)
+                }
                 return onOpenPopup(extension, action)
             }
         })
+    }
+
+    // --- Config Helpers (shared by individual and batched bootstrap IPCs) ---
+
+    private fun toJsonValue(value: Any?): Any? {
+        return when (value) {
+            null -> JSONObject.NULL
+            is JSONObject, is JSONArray, is String, is Number, is Boolean -> value
+            is Map<*, *> -> {
+                val obj = JSONObject()
+                for ((k, v) in value) {
+                    if (k != null) {
+                        obj.put(k.toString(), toJsonValue(v))
+                    }
+                }
+                obj
+            }
+            is Collection<*> -> {
+                val arr = JSONArray()
+                for (item in value) {
+                    arr.put(toJsonValue(item))
+                }
+                arr
+            }
+            else -> value.toString()
+        }
+    }
+
+    private fun buildCoreConfigJson(map: Map<*, *>): JSONObject {
+        return JSONObject().apply {
+            put("type", "updateConfig")
+            put("adBlockEnabled", (map["adBlockEnabled"] as? Boolean) ?: true)
+            put("cosmeticAdBlock", (map["cosmeticAdBlock"] as? Boolean) ?: true)
+            put("forceDarkGlobal", (map["forceDarkGlobal"] as? Boolean) ?: false)
+            put("youtubeAppMode", (map["youtubeAppMode"] as? Boolean) ?: true)
+            put("youtubeBackgroundPlay", (map["youtubeBackgroundPlay"] as? Boolean) ?: true)
+
+            val allowlist = (map["allowlistedHosts"] as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList()
+            put("allowlistedHosts", JSONArray(allowlist))
+
+            val customRules = (map["customFilterRules"] as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList()
+            put("customFilterRules", JSONArray(customRules))
+
+            val siteMap = (map["forceDarkSites"] as? Map<*, *>) ?: emptyMap<Any?, Any?>()
+            val siteJson = JSONObject()
+            for ((k, v) in siteMap) {
+                if (k != null) siteJson.put(k.toString(), v == true)
+            }
+            put("forceDarkSites", siteJson)
+
+            val zappedMap = (map["zappedSelectors"] as? Map<*, *>) ?: emptyMap<Any?, Any?>()
+            val zappedJson = JSONObject()
+            for ((k, v) in zappedMap) {
+                if (k != null) {
+                    val list = (v as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList()
+                    zappedJson.put(k.toString(), JSONArray(list))
+                }
+            }
+            put("zappedSelectors", zappedJson)
+
+            val boostsMap = (map["boosts"] as? Map<*, *>) ?: emptyMap<Any?, Any?>()
+            val boostsJson = JSONObject()
+            for ((host, cfg) in boostsMap) {
+                if (host != null && cfg is Map<*, *>) {
+                    boostsJson.put(host.toString(), toJsonValue(cfg))
+                }
+            }
+            put("boosts", boostsJson)
+
+            val scripts = (map["userscripts"] as? List<*>) ?: emptyList<Any?>()
+            val scriptsArr = JSONArray()
+            for (s in scripts) {
+                if (s is Map<*, *>) {
+                    scriptsArr.put(toJsonValue(s))
+                }
+            }
+            put("userscripts", scriptsArr)
+        }
+    }
+
+    private fun applyCoreExtensionConfigMap(map: Map<*, *>) {
+        val json = buildCoreConfigJson(map)
+        latestCoreConfig = json
+        coreExtensionPort?.let { port ->
+            try {
+                port.postMessage(json)
+                coreConfigSentOnPort = true
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun applyCoreExtensionDelta(op: String, dataMap: Map<*, *>) {
+        if (op.isEmpty()) return
+        val cfg = latestCoreConfig ?: JSONObject().apply {
+            put("type", "updateConfig")
+            put("adBlockEnabled", true)
+            put("cosmeticAdBlock", true)
+            put("forceDarkGlobal", false)
+            put("youtubeAppMode", true)
+            put("youtubeBackgroundPlay", true)
+            put("allowlistedHosts", JSONArray())
+            put("customFilterRules", JSONArray())
+            put("forceDarkSites", JSONObject())
+            put("zappedSelectors", JSONObject())
+            put("boosts", JSONObject())
+            put("userscripts", JSONArray())
+        }.also { latestCoreConfig = it }
+
+        when (op) {
+            "setForceDarkSite" -> {
+                val host = dataMap["host"]?.toString()?.trim().orEmpty()
+                val enabledObj = dataMap["enabled"]
+                if (host.isNotEmpty()) {
+                    val sites = cfg.optJSONObject("forceDarkSites") ?: JSONObject().also {
+                        cfg.put("forceDarkSites", it)
+                    }
+                    if (enabledObj == null) {
+                        sites.remove(host)
+                    } else {
+                        sites.put(host, enabledObj == true)
+                    }
+                }
+            }
+            "setSiteBoost" -> {
+                val host = dataMap["host"]?.toString()?.trim().orEmpty()
+                if (host.isNotEmpty()) {
+                    val boosts = cfg.optJSONObject("boosts") ?: JSONObject().also {
+                        cfg.put("boosts", it)
+                    }
+                    val boostVal = dataMap["boost"]
+                    if (boostVal is Map<*, *>) {
+                        boosts.put(host, toJsonValue(boostVal))
+                    } else {
+                        boosts.remove(host)
+                    }
+                }
+            }
+            "addZappedSelector" -> {
+                val host = dataMap["host"]?.toString()?.trim().orEmpty()
+                val selector = dataMap["selector"]?.toString()?.trim().orEmpty()
+                if (host.isNotEmpty() && selector.isNotEmpty()) {
+                    val zapped = cfg.optJSONObject("zappedSelectors") ?: JSONObject().also {
+                        cfg.put("zappedSelectors", it)
+                    }
+                    val arr = zapped.optJSONArray(host) ?: JSONArray().also { zapped.put(host, it) }
+                    var exists = false
+                    for (i in 0 until arr.length()) {
+                        if (arr.optString(i) == selector) {
+                            exists = true
+                            break
+                        }
+                    }
+                    if (!exists) arr.put(selector)
+                }
+            }
+            "clearZappedHost" -> {
+                val host = dataMap["host"]?.toString()?.trim().orEmpty()
+                if (host.isNotEmpty()) {
+                    cfg.optJSONObject("zappedSelectors")?.remove(host)
+                }
+            }
+            "setAllowlistedHosts" -> {
+                val list = (dataMap["allowlistedHosts"] as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList()
+                cfg.put("allowlistedHosts", JSONArray(list))
+            }
+            "setFilterRules" -> {
+                val list = (dataMap["customFilterRules"] as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList()
+                cfg.put("customFilterRules", JSONArray(list))
+            }
+            "setUserscripts" -> {
+                val list = (dataMap["userscripts"] as? List<*>) ?: emptyList<Any?>()
+                val arr = JSONArray()
+                for (item in list) {
+                    if (item is Map<*, *>) arr.put(toJsonValue(item))
+                }
+                cfg.put("userscripts", arr)
+            }
+        }
+
+        val dataJson = (toJsonValue(dataMap) as? JSONObject) ?: JSONObject()
+        val deltaMsg = JSONObject().apply {
+            put("type", "configDelta")
+            put("op", op)
+            put("data", dataJson)
+        }
+        coreExtensionPort?.let { port ->
+            try {
+                port.postMessage(deltaMsg)
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun applyPrivacySettings(
+        etpLevel: String,
+        httpsOnly: Boolean,
+        colorScheme: String?,
+        darkPreferred: Boolean
+    ) {
+        val rt = runtimeInstance
+        if (rt == null) {
+            pendingPrivacySettings = PendingPrivacySettings(etpLevel, httpsOnly, colorScheme, darkPreferred)
+            return
+        }
+        applyPrivacySettingsToRuntime(rt, etpLevel, httpsOnly, colorScheme, darkPreferred)
+    }
+
+    private fun applyPrivacySettingsToRuntime(
+        rt: GeckoRuntime,
+        etpLevel: String,
+        httpsOnly: Boolean,
+        colorScheme: String?,
+        darkPreferred: Boolean
+    ) {
+        val cb = rt.settings.contentBlocking
+        when (etpLevel) {
+            "strict" -> {
+                cb.setEnhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.STRICT)
+                cb.setAntiTracking(ContentBlocking.AntiTracking.STRICT)
+            }
+            "standard" -> {
+                cb.setEnhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.DEFAULT)
+                cb.setAntiTracking(ContentBlocking.AntiTracking.DEFAULT)
+            }
+            else -> {
+                cb.setEnhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.NONE)
+                cb.setAntiTracking(ContentBlocking.AntiTracking.NONE)
+            }
+        }
+        rt.settings.allowInsecureConnections =
+            if (httpsOnly) GeckoRuntimeSettings.HTTPS_ONLY
+            else GeckoRuntimeSettings.ALLOW_ALL
+        rt.settings.preferredColorScheme = when (colorScheme) {
+            "light" -> GeckoRuntimeSettings.COLOR_SCHEME_LIGHT
+            "dark", "oled" -> GeckoRuntimeSettings.COLOR_SCHEME_DARK
+            "system" -> GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM
+            else -> if (darkPreferred) GeckoRuntimeSettings.COLOR_SCHEME_DARK
+            else GeckoRuntimeSettings.COLOR_SCHEME_LIGHT
+        }
+    }
+
+    private fun applyDohConfig(mode: String, customUrl: String? = null) {
+        val (_, uri) = resolveDohConfig(mode, customUrl)
+        // Persist immediately so next cold start configures TRR in GeckoRuntimeSettings.Builder
+        try {
+            appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(PREF_DOH_MODE, mode)
+                .putString(PREF_DOH_URI, uri)
+                .apply()
+        } catch (_: Exception) {}
+
+        val rt = runtimeInstance
+        if (rt == null) {
+            pendingDohConfig = mode to customUrl
+            return
+        }
+        applyDohToRuntime(rt, mode, customUrl)
+    }
+
+    private fun applyDohToRuntime(rt: GeckoRuntime, mode: String, customUrl: String?) {
+        val (trrMode, uri) = resolveDohConfig(mode, customUrl)
+        try {
+            rt.settings.setTrustedRecursiveResolverMode(trrMode)
+            if (uri.isNotEmpty()) {
+                rt.settings.setTrustedRecursiveResolverUri(uri)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "setDohConfig failed: ${e.message}")
+        }
+    }
+
+    private fun applyMediaOptions(backgroundPlay: Boolean, autoPip: Boolean) {
+        backgroundPlayEnabled = backgroundPlay
+        autoPipEnabled = autoPip
+        // Never disable suspendMediaWhenInactive globally on all sessions:
+        // keep it true on idle background tabs, and false ONLY on active playing / PiP session.
+        val activeMedia = activeMediaGeckoSession
+        sessions.values.forEach { managed ->
+            val s = managed.session ?: return@forEach
+            val keepAlive = s === activeMedia && (isInPipMode || (isMediaPlaying && (backgroundPlayEnabled || autoPipEnabled)))
+            setSessionMediaKeepAlive(s, keepAlive)
+        }
+        if (!backgroundPlayEnabled) {
+            MediaPlaybackService.stopService(appContext)
+        }
+        pipHost?.updateAutoPip(shouldAutoEnterPip(), videoAspectWidth, videoAspectHeight)
+    }
+
+    private fun applyViewportBackgroundColor(color: Int) {
+        viewportBgColor = color
+        runOnMain {
+            geckoViews.values.forEach { view ->
+                view.setBackgroundColor(color)
+                // Do NOT call coverUntilFirstPaint(color) on already-painted views (it blanks content!)
+                try {
+                    view.session?.compositorController?.setClearColor(color)
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun setAutoHideChromeEnabled(enabled: Boolean) {
+        autoHideChromeEnabled = enabled
+        scrollDeltaAccum = 0f
+        if (!enabled && chromeHidden) {
+            chromeHidden = false
+            emitEvent(mapOf("type" to "chromeVisibility", "hidden" to false))
+        }
+    }
+
+    private fun resetChromeVisibility(tabId: String) {
+        if (tabId == activeTabId) {
+            scrollDeltaAccum = 0f
+            if (chromeHidden) {
+                chromeHidden = false
+                emitEvent(mapOf("type" to "chromeVisibility", "hidden" to false))
+            }
+        }
     }
 
     // --- MethodChannel Dispatcher ---
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "getStorageDirectory" -> {
+                // Runtime-free so Dart can load boot.json before GeckoRuntime initializes!
+                result.success(appContext.filesDir.absolutePath)
+            }
+
+            "getInitialIntentUrl" -> {
+                val url = initialIntentUrl
+                initialIntentUrl = null
+                result.success(url)
+            }
+
+            "bootstrapEngineConfig" -> {
+                val args = call.arguments as? Map<*, *> ?: emptyMap<Any?, Any?>()
+                val etp = (args["etpLevel"] as? String)
+                    ?: (args["antiTracking"] as? String)
+                    ?: "strict"
+                val httpsOnly = (args["httpsOnly"] as? Boolean) ?: true
+                val colorScheme = args["colorScheme"] as? String
+                val darkPreferred = (args["darkPreferred"] as? Boolean) ?: (colorScheme != "light")
+                applyPrivacySettings(etp, httpsOnly, colorScheme, darkPreferred)
+
+                val dohMode = (args["dohMode"] as? String) ?: "cloudflare"
+                val dohUrl = (args["dohUrl"] as? String) ?: (args["url"] as? String)
+                applyDohConfig(dohMode, dohUrl)
+
+                (args["viewportBgColor"] as? Number)?.toInt()?.let { color ->
+                    applyViewportBackgroundColor(color)
+                }
+
+                val bgPlay = (args["backgroundPlay"] as? Boolean)
+                    ?: (args["backgroundPlayEnabled"] as? Boolean)
+                    ?: true
+                val autoPip = (args["autoPip"] as? Boolean)
+                    ?: (args["autoPipEnabled"] as? Boolean)
+                    ?: true
+                applyMediaOptions(bgPlay, autoPip)
+
+                (args["autoHideChromeEnabled"] as? Boolean)?.let { enabled ->
+                    setAutoHideChromeEnabled(enabled)
+                }
+
+                val coreCfg = args["coreConfig"] as? Map<*, *>
+                if (coreCfg != null) {
+                    applyCoreExtensionConfigMap(coreCfg)
+                }
+                result.success(null)
+            }
+
+            "setAutoHideChromeEnabled" -> {
+                val enabled = call.argument<Boolean>("enabled") ?: false
+                setAutoHideChromeEnabled(enabled)
+                result.success(null)
+            }
+
+            "closeTabs" -> {
+                val tabIds = call.argument<List<String>>("tabIds") ?: emptyList()
+                for (id in tabIds) {
+                    closeTab(id)
+                }
+                result.success(null)
+            }
+
+            "sleepTabs" -> {
+                val tabIds = call.argument<List<String>>("tabIds") ?: emptyList()
+                for (id in tabIds) {
+                    sleepTab(id)
+                }
+                result.success(null)
+            }
+
+            "updateCoreExtensionDelta" -> {
+                val op = call.argument<String>("op") ?: ""
+                val nestedData = call.argument<Map<String, Any?>>("data")
+                val dataMap: Map<*, *> = nestedData ?: ((call.arguments as? Map<*, *>)?.filterKeys { it != "op" } ?: emptyMap<Any?, Any?>())
+                applyCoreExtensionDelta(op, dataMap)
+                result.success(null)
+            }
+
             "switchTab" -> {
                 val tabId = call.argument<String>("tabId") ?: return result.success(null)
                 val url = call.argument<String>("url") ?: ""
@@ -732,30 +1789,21 @@ class GeckoEngineController(
             }
 
             "setMediaOptions" -> {
-                backgroundPlayEnabled = call.argument<Boolean>("backgroundPlay") ?: true
-                autoPipEnabled = call.argument<Boolean>("autoPip") ?: true
-                sessions.values.forEach { managed ->
-                    managed.session?.settings?.suspendMediaWhenInactive = !backgroundPlayEnabled
-                    if (!backgroundPlayEnabled) {
-                        managed.session?.sessionPictureInPicture?.setKeepActive(false)
-                    }
-                }
-                if (!backgroundPlayEnabled) {
-                    MediaPlaybackService.stopService(appContext)
-                }
-                pipHost?.updateAutoPip(shouldAutoEnterPip(), videoAspectWidth, videoAspectHeight)
+                val bgPlay = call.argument<Boolean>("backgroundPlay") ?: true
+                val autoPip = call.argument<Boolean>("autoPip") ?: true
+                applyMediaOptions(bgPlay, autoPip)
                 result.success(null)
             }
 
             "deactivatePrimary" -> {
                 activeTabId?.let { id ->
                     sessions[id]?.session?.let { s ->
-                        if (!(s === activeMediaGeckoSession && isMediaPlaying && backgroundPlayEnabled)) {
+                        if (!(s === activeMediaGeckoSession && (isMediaPlaying || isInPipMode) && backgroundPlayEnabled)) {
                             s.setActive(false)
                         }
                         s.setFocused(false)
                         s.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
-                        runtime.webExtensionController.setTabActive(s, false)
+                        runtimeInstance?.webExtensionController?.setTabActive(s, false)
                     }
                 }
                 geckoViews["primary"]?.releaseSession()
@@ -764,13 +1812,7 @@ class GeckoEngineController(
 
             "setViewportBackgroundColor" -> {
                 val color = (call.argument<Number>("color")?.toInt()) ?: viewportBgColor
-                viewportBgColor = color
-                mainHandler.post {
-                    geckoViews.values.forEach { view ->
-                        view.setBackgroundColor(color)
-                        view.coverUntilFirstPaint(color)
-                    }
-                }
+                applyViewportBackgroundColor(color)
                 result.success(null)
             }
 
@@ -778,11 +1820,7 @@ class GeckoEngineController(
                 val cmd = call.argument<String>("cmd") ?: ""
                 val value = call.argument<Any>("value")
                 if (cmd.isNotEmpty()) {
-                    coreExtensionPort?.postMessage(JSONObject().apply {
-                        put("type", "youtubeCmd")
-                        put("cmd", cmd)
-                        if (value != null) put("value", value)
-                    })
+                    postYoutubeCmd(cmd, value = value)
                 }
                 result.success(null)
             }
@@ -883,7 +1921,9 @@ class GeckoEngineController(
 
             "setDesktopMode" -> {
                 val tabId = call.argument<String>("tabId") ?: activeTabId
-                val enabled = call.argument<Boolean>("enabled") ?: false
+                // Accept both "enabled" and "desktopMode" keys for full compatibility
+                val enabled = (call.argument<Boolean>("enabled")
+                    ?: call.argument<Boolean>("desktopMode")) == true
                 sessions[tabId]?.let { managed ->
                     managed.desktopMode = enabled
                     managed.session?.settings?.userAgentMode =
@@ -912,10 +1952,11 @@ class GeckoEngineController(
             "setViewportVisible" -> {
                 val visible = call.argument<Boolean>("visible") ?: true
                 isViewportVisible = visible
-                mainHandler.post {
-                    val vis = if (visible) View.VISIBLE else View.INVISIBLE
-                    geckoViews["primary"]?.visibility = vis
-                    geckoViews["secondary"]?.visibility = vis
+                runOnMain {
+                    val primaryVis = if (visible || isInPipMode) View.VISIBLE else View.INVISIBLE
+                    val secondaryVis = if (visible) View.VISIBLE else View.INVISIBLE
+                    geckoViews["primary"]?.visibility = primaryVis
+                    geckoViews["secondary"]?.visibility = secondaryVis
                 }
                 result.success(null)
             }
@@ -947,32 +1988,7 @@ class GeckoEngineController(
                 val httpsOnly = call.argument<Boolean>("httpsOnly") ?: true
                 val colorScheme = call.argument<String>("colorScheme")
                 val darkPreferred = call.argument<Boolean>("darkPreferred") ?: true
-
-                val cb = runtime.settings.contentBlocking
-                when (etp) {
-                    "strict" -> {
-                        cb.setEnhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.STRICT)
-                        cb.setAntiTracking(ContentBlocking.AntiTracking.STRICT)
-                    }
-                    "standard" -> {
-                        cb.setEnhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.DEFAULT)
-                        cb.setAntiTracking(ContentBlocking.AntiTracking.DEFAULT)
-                    }
-                    else -> {
-                        cb.setEnhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.NONE)
-                        cb.setAntiTracking(ContentBlocking.AntiTracking.NONE)
-                    }
-                }
-                runtime.settings.allowInsecureConnections =
-                    if (httpsOnly) GeckoRuntimeSettings.HTTPS_ONLY
-                    else GeckoRuntimeSettings.ALLOW_ALL
-                runtime.settings.preferredColorScheme = when (colorScheme) {
-                    "light" -> GeckoRuntimeSettings.COLOR_SCHEME_LIGHT
-                    "dark", "oled" -> GeckoRuntimeSettings.COLOR_SCHEME_DARK
-                    "system" -> GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM
-                    else -> if (darkPreferred) GeckoRuntimeSettings.COLOR_SCHEME_DARK
-                    else GeckoRuntimeSettings.COLOR_SCHEME_LIGHT
-                }
+                applyPrivacySettings(etp, httpsOnly, colorScheme, darkPreferred)
                 result.success(null)
             }
 
@@ -985,7 +2001,8 @@ class GeckoEngineController(
                 if (cookies) flags = flags or StorageController.ClearFlags.COOKIES
                 if (siteData) flags = flags or StorageController.ClearFlags.SITE_DATA
                 if (flags != 0L) {
-                    runtime.storageController.clearData(flags).accept(
+                    val rt = ensureRuntimeInitialized()
+                    rt.storageController.clearData(flags).accept(
                         { result.success(null) },
                         { result.success(null) }
                     )
@@ -996,20 +2013,8 @@ class GeckoEngineController(
 
             "setDohConfig" -> {
                 val mode = call.argument<String>("mode") ?: "cloudflare"
-                val (trrMode, uri) = when (mode) {
-                    "off" -> GeckoRuntimeSettings.TRR_MODE_OFF to ""
-                    "quad9" -> GeckoRuntimeSettings.TRR_MODE_FIRST to "https://dns.quad9.net/dns-query"
-                    "adguard" -> GeckoRuntimeSettings.TRR_MODE_FIRST to "https://dns.adguard-dns.com/dns-query"
-                    else -> GeckoRuntimeSettings.TRR_MODE_FIRST to "https://mozilla.cloudflare-dns.com/dns-query"
-                }
-                try {
-                    runtime.settings.setTrustedRecursiveResolverMode(trrMode)
-                    if (uri.isNotEmpty()) {
-                        runtime.settings.setTrustedRecursiveResolverUri(uri)
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "setDohConfig failed: ${e.message}")
-                }
+                val customUrl = call.argument<String>("dohUrl") ?: call.argument<String>("url")
+                applyDohConfig(mode, customUrl)
                 result.success(null)
             }
 
@@ -1063,7 +2068,8 @@ class GeckoEngineController(
                                         mapOf(
                                             "ok" to true,
                                             "filename" to safeName,
-                                            "uri" to savedUri
+                                            "uri" to savedUri,
+                                            "filePath" to savedUri
                                         )
                                     )
                                 }
@@ -1123,58 +2129,8 @@ class GeckoEngineController(
             }
 
             "syncCoreExtensionConfig" -> {
-                val json = JSONObject().apply {
-                    put("type", "updateConfig")
-                    put("adBlockEnabled", call.argument<Boolean>("adBlockEnabled") ?: true)
-                    put("cosmeticAdBlock", call.argument<Boolean>("cosmeticAdBlock") ?: true)
-                    put("forceDarkGlobal", call.argument<Boolean>("forceDarkGlobal") ?: false)
-                    put("youtubeAppMode", call.argument<Boolean>("youtubeAppMode") ?: true)
-                    put("youtubeBackgroundPlay", call.argument<Boolean>("youtubeBackgroundPlay") ?: true)
-
-                    val allowlist = call.argument<List<String>>("allowlistedHosts") ?: emptyList()
-                    put("allowlistedHosts", JSONArray(allowlist))
-
-                    val customRules = call.argument<List<String>>("customFilterRules") ?: emptyList()
-                    put("customFilterRules", JSONArray(customRules))
-
-                    val siteMap = call.argument<Map<String, Any?>>("forceDarkSites") ?: emptyMap()
-                    val siteJson = JSONObject()
-                    for ((k, v) in siteMap) {
-                        siteJson.put(k, v == true)
-                    }
-                    put("forceDarkSites", siteJson)
-
-                    val zappedMap = call.argument<Map<String, List<String>>>("zappedSelectors") ?: emptyMap()
-                    val zappedJson = JSONObject()
-                    for ((k, v) in zappedMap) {
-                        zappedJson.put(k, JSONArray(v))
-                    }
-                    put("zappedSelectors", zappedJson)
-
-                    val boostsMap = call.argument<Map<String, Map<String, Any?>>>("boosts") ?: emptyMap()
-                    val boostsJson = JSONObject()
-                    for ((host, cfg) in boostsMap) {
-                        val bObj = JSONObject()
-                        for ((bk, bv) in cfg) {
-                            bObj.put(bk, bv)
-                        }
-                        boostsJson.put(host, bObj)
-                    }
-                    put("boosts", boostsJson)
-
-                    val scripts = call.argument<List<Map<String, Any?>>>("userscripts") ?: emptyList()
-                    val scriptsArr = JSONArray()
-                    for (s in scripts) {
-                        val obj = JSONObject()
-                        for ((k, v) in s) {
-                            obj.put(k, v)
-                        }
-                        scriptsArr.put(obj)
-                    }
-                    put("userscripts", scriptsArr)
-                }
-                latestCoreConfig = json
-                coreExtensionPort?.postMessage(json)
+                val args = call.arguments as? Map<*, *> ?: emptyMap<Any?, Any?>()
+                applyCoreExtensionConfigMap(args)
                 result.success(null)
             }
 
@@ -1209,7 +2165,8 @@ class GeckoEngineController(
             }
 
             "listExtensions" -> {
-                runtime.webExtensionController.list().accept(
+                val rt = ensureRuntimeInitialized()
+                rt.webExtensionController.list().accept(
                     { list ->
                         val items = ArrayList<Map<String, Any?>>()
                         list?.forEach { ext ->
@@ -1228,11 +2185,11 @@ class GeckoEngineController(
                                 )
                             )
                         }
-                        mainHandler.post { result.success(items) }
+                        runOnMain { result.success(items) }
                     },
                     { err ->
                         Log.w(TAG, "listExtensions error: ${err?.message}")
-                        mainHandler.post { result.success(emptyList<Map<String, Any?>>()) }
+                        runOnMain { result.success(emptyList<Map<String, Any?>>()) }
                     }
                 )
             }
@@ -1243,13 +2200,14 @@ class GeckoEngineController(
                     result.success(mapOf("ok" to false, "error" to "Empty extension URL"))
                     return
                 }
-                runtime.webExtensionController
+                val rt = ensureRuntimeInitialized()
+                rt.webExtensionController
                     .install(url, WebExtensionController.INSTALLATION_METHOD_MANAGER)
                     .accept(
                         { ext ->
                             if (ext != null) {
                                 registerExtensionDelegates(ext)
-                                mainHandler.post {
+                                runOnMain {
                                     result.success(
                                         mapOf(
                                             "ok" to true,
@@ -1259,13 +2217,13 @@ class GeckoEngineController(
                                     )
                                 }
                             } else {
-                                mainHandler.post {
+                                runOnMain {
                                     result.success(mapOf("ok" to false, "error" to "Install cancelled"))
                                 }
                             }
                         },
                         { err ->
-                            mainHandler.post {
+                            runOnMain {
                                 result.success(
                                     mapOf(
                                         "ok" to false,
@@ -1281,17 +2239,18 @@ class GeckoEngineController(
                 val id = call.argument<String>("id") ?: ""
                 val enabled = call.argument<Boolean>("enabled") ?: true
                 val ext = extensionCache[id] ?: return result.success(false)
+                val rt = ensureRuntimeInitialized()
                 val op = if (enabled) {
-                    runtime.webExtensionController.enable(ext, WebExtensionController.EnableSource.USER)
+                    rt.webExtensionController.enable(ext, WebExtensionController.EnableSource.USER)
                 } else {
-                    runtime.webExtensionController.disable(ext, WebExtensionController.EnableSource.USER)
+                    rt.webExtensionController.disable(ext, WebExtensionController.EnableSource.USER)
                 }
                 op.accept(
                     { updated ->
                         if (updated != null) extensionCache[updated.id] = updated
-                        mainHandler.post { result.success(true) }
+                        runOnMain { result.success(true) }
                     },
-                    { mainHandler.post { result.success(false) } }
+                    { runOnMain { result.success(false) } }
                 )
             }
 
@@ -1299,25 +2258,27 @@ class GeckoEngineController(
                 val id = call.argument<String>("id") ?: ""
                 val allowed = call.argument<Boolean>("allowed") ?: false
                 val ext = extensionCache[id] ?: return result.success(false)
-                runtime.webExtensionController.setAllowedInPrivateBrowsing(ext, allowed).accept(
+                val rt = ensureRuntimeInitialized()
+                rt.webExtensionController.setAllowedInPrivateBrowsing(ext, allowed).accept(
                     { updated ->
                         if (updated != null) extensionCache[updated.id] = updated
-                        mainHandler.post { result.success(true) }
+                        runOnMain { result.success(true) }
                     },
-                    { mainHandler.post { result.success(false) } }
+                    { runOnMain { result.success(false) } }
                 )
             }
 
             "uninstallExtension" -> {
                 val id = call.argument<String>("id") ?: ""
                 val ext = extensionCache[id] ?: return result.success(false)
-                runtime.webExtensionController.uninstall(ext).accept(
+                val rt = ensureRuntimeInitialized()
+                rt.webExtensionController.uninstall(ext).accept(
                     {
                         extensionCache.remove(id)
                         extensionActions.remove(id)
-                        mainHandler.post { result.success(true) }
+                        runOnMain { result.success(true) }
                     },
-                    { mainHandler.post { result.success(false) } }
+                    { runOnMain { result.success(false) } }
                 )
             }
 
@@ -1391,12 +2352,6 @@ class GeckoEngineController(
                 result.success(null)
             }
 
-            "getInitialIntentUrl" -> {
-                val url = initialIntentUrl
-                initialIntentUrl = null
-                result.success(url)
-            }
-
             else -> result.notImplemented()
         }
     }
@@ -1412,13 +2367,14 @@ class GeckoEngineController(
         loadIfNew: Boolean,
         forceLoad: Boolean = false
     ) {
+        val rt = ensureRuntimeInitialized()
         activeTabId?.let { prevId ->
             if (prevId != tabId) {
                 sessions[prevId]?.session?.let { prev ->
-                    runtime.webExtensionController.setTabActive(prev, false)
+                    rt.webExtensionController.setTabActive(prev, false)
                     if (prevId != splitTabId) {
                         val keepForMedia =
-                            prev === activeMediaGeckoSession && isMediaPlaying && backgroundPlayEnabled
+                            prev === activeMediaGeckoSession && (isMediaPlaying || isInPipMode) && backgroundPlayEnabled
                         if (!keepForMedia) {
                             prev.setActive(false)
                         }
@@ -1430,8 +2386,10 @@ class GeckoEngineController(
         }
 
         activeTabId = tabId
+        resetChromeVisibility(tabId)
         val managed = getOrCreateManagedSession(tabId, url, isPrivate, desktopMode, contextId)
-        val createdFresh = ensureSessionOpen(managed)
+        managed.lastActivatedAt = System.currentTimeMillis()
+        val createdFresh = ensureSessionOpen(managed, rt)
         val session = managed.session!!
         attachSessionToSlot("primary", session)
 
@@ -1440,8 +2398,10 @@ class GeckoEngineController(
             managed.lastUrl = url
             session.loadUri(url)
         } else if (createdFresh) {
-            val saved = managed.savedState
+            val saved = managed.savedState ?: loadSessionStateFromDisk(tabId)
             if (saved != null && !forceLoad) {
+                managed.savedState = null
+                managed.hasDiskSavedState = false
                 session.restoreState(saved)
             } else if (loadIfNew && isWebUrl) {
                 managed.lastUrl = url
@@ -1460,15 +2420,19 @@ class GeckoEngineController(
         desktopMode: Boolean,
         contextId: String?
     ) {
+        val rt = ensureRuntimeInitialized()
         splitTabId = tabId
         val managed = getOrCreateManagedSession(tabId, url, isPrivate, desktopMode, contextId)
-        val createdFresh = ensureSessionOpen(managed)
+        managed.lastActivatedAt = System.currentTimeMillis()
+        val createdFresh = ensureSessionOpen(managed, rt)
         val session = managed.session!!
         attachSessionToSlot("secondary", session)
 
         if (createdFresh) {
-            val saved = managed.savedState
+            val saved = managed.savedState ?: loadSessionStateFromDisk(tabId)
             if (saved != null) {
+                managed.savedState = null
+                managed.hasDiskSavedState = false
                 session.restoreState(saved)
             } else if (url.isNotEmpty() && !url.startsWith("aether://")) {
                 managed.lastUrl = url
@@ -1488,7 +2452,7 @@ class GeckoEngineController(
         if (prevSplit != null && prevSplit != activeTabId) {
             prevSession?.let { s ->
                 val keepForMedia =
-                    s === activeMediaGeckoSession && isMediaPlaying && backgroundPlayEnabled
+                    s === activeMediaGeckoSession && (isMediaPlaying || isInPipMode) && backgroundPlayEnabled
                 if (!keepForMedia) {
                     s.setActive(false)
                 }
@@ -1499,6 +2463,16 @@ class GeckoEngineController(
 
     private fun openGlance(url: String, isPrivate: Boolean, contextId: String?) {
         closeGlance()
+        val rt = ensureRuntimeInitialized()
+        // Demote primary focus & priority while floating Glance is active (avoids 3x PRIORITY_HIGH)
+        activeTabId?.let { id ->
+            sessions[id]?.session?.let { primary ->
+                try {
+                    primary.setFocused(false)
+                    primary.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
+                } catch (_: Exception) {}
+            }
+        }
         val managed = ManagedSession(
             tabId = "__glance__",
             session = null,
@@ -1508,7 +2482,7 @@ class GeckoEngineController(
             lastUrl = url
         )
         val session = createConfiguredSession(managed)
-        session.open(runtime)
+        session.open(rt)
         managed.session = session
         glanceSession = managed
         attachSessionToSlot("glance", session)
@@ -1518,25 +2492,33 @@ class GeckoEngineController(
     private fun promoteGlanceToTab(newTabId: String) {
         val g = glanceSession ?: return
         glanceSession = null
+        val rt = ensureRuntimeInitialized()
         // Deactivate previous primary session so WebExtensions see only one active tab
         activeTabId?.let { prevId ->
             sessions[prevId]?.session?.let { prev ->
-                runtime.webExtensionController.setTabActive(prev, false)
+                rt.webExtensionController.setTabActive(prev, false)
                 if (prevId != splitTabId &&
-                    !(prev === activeMediaGeckoSession && isMediaPlaying && backgroundPlayEnabled)
+                    !(prev === activeMediaGeckoSession && (isMediaPlaying || isInPipMode) && backgroundPlayEnabled)
                 ) {
                     prev.setActive(false)
                 }
                 prev.setFocused(false)
+                prev.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
             }
         }
         val glanceView = geckoViews["glance"]
         if (glanceView != null && glanceView.session === g.session) {
             glanceView.releaseSession()
         }
-        val promoted = g.copy(tabId = newTabId)
+        val promoted = g.copy(
+            tabId = newTabId,
+            lastActivatedAt = System.currentTimeMillis(),
+            lastCanGoBack = null,
+            lastCanGoForward = null
+        )
         sessions[newTabId] = promoted
         activeTabId = newTabId
+        resetChromeVisibility(newTabId)
         promoted.session?.let { s ->
             attachDelegates(s, promoted)
             attachSessionToSlot("primary", s)
@@ -1555,6 +2537,19 @@ class GeckoEngineController(
             closing?.close()
         } catch (_: Exception) {}
         g.session = null
+        // Restore primary session priority & focus when Glance closes
+        if (!isDisposed) {
+            activeTabId?.let { id ->
+                sessions[id]?.session?.let { primary ->
+                    if (primary.isOpen && geckoViews["primary"]?.session === primary) {
+                        try {
+                            primary.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+                            primary.setFocused(true)
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
+        }
     }
 
     private fun getOrCreateManagedSession(
@@ -1580,45 +2575,146 @@ class GeckoEngineController(
         }
     }
 
-    private fun ensureSessionOpen(managed: ManagedSession): Boolean {
+    private fun ensureSessionOpen(managed: ManagedSession, rt: GeckoRuntime): Boolean {
         if (managed.session == null || !managed.session!!.isOpen) {
+            managed.lastCanGoBack = null
+            managed.lastCanGoForward = null
             val s = createConfiguredSession(managed)
-            s.open(runtime)
+            s.open(rt)
             managed.session = s
             return true
         }
         return false
     }
 
+    // --- Disk-backed SessionState cache for sleeping tabs ---
+
+    private fun sessionStateFile(tabId: String): File {
+        val safeId = tabId.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(96)
+        return File(sessionStateDir, "$safeId.json")
+    }
+
+    private fun persistSessionStateToDisk(tabId: String, state: GeckoSession.SessionState) {
+        val serialized = try {
+            state.toString()
+        } catch (_: Exception) {
+            return
+        }
+        if (serialized.isEmpty()) return
+        inFlightSleepStates[tabId] = serialized
+        if (isDisposed) return
+        try {
+            ioExecutor.execute {
+                try {
+                    val target = sessionStateFile(tabId)
+                    val tmp = File(sessionStateDir, "${target.name}.tmp")
+                    tmp.writeText(serialized)
+                    if (!tmp.renameTo(target)) {
+                        target.writeText(serialized)
+                        tmp.delete()
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "persistSessionStateToDisk failed: ${e.message}")
+                } finally {
+                    inFlightSleepStates.remove(tabId, serialized)
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun loadSessionStateFromDisk(tabId: String): GeckoSession.SessionState? {
+        val serialized = inFlightSleepStates[tabId] ?: run {
+            val file = sessionStateFile(tabId)
+            if (!file.exists()) return null
+            try {
+                file.readText()
+            } catch (_: Exception) {
+                null
+            }
+        }
+        if (serialized.isNullOrEmpty()) return null
+        return try {
+            GeckoSession.SessionState.fromString(serialized)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun deleteSessionStateFile(tabId: String) {
+        inFlightSleepStates.remove(tabId)
+        if (isDisposed) return
+        try {
+            ioExecutor.execute {
+                try {
+                    val file = sessionStateFile(tabId)
+                    if (file.exists()) file.delete()
+                } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun finishSleepClose(managed: ManagedSession, session: GeckoSession) {
+        managed.pendingSleepClose?.let { mainHandler.removeCallbacks(it) }
+        managed.pendingSleepClose = null
+        if (managed.sleepClosingSession === session) {
+            managed.sleepClosingSession = null
+        }
+        val leftover = managed.savedState
+        if (leftover != null && !managed.hasDiskSavedState) {
+            persistSessionStateToDisk(managed.tabId, leftover)
+            managed.hasDiskSavedState = true
+            managed.savedState = null
+        }
+        try {
+            if (session.isOpen) session.close()
+        } catch (_: Exception) {}
+    }
+
     private fun sleepTab(tabId: String) {
         if (tabId == activeTabId || tabId == splitTabId) return
         val managed = sessions[tabId] ?: return
         val s = managed.session ?: return
-        if (s === activeMediaGeckoSession && isMediaPlaying && backgroundPlayEnabled) return
+        if (s === activeMediaGeckoSession && (isMediaPlaying || isInPipMode) && backgroundPlayEnabled) return
         managed.session = null
+        managed.sleepClosingSession = s
+        managed.hasDiskSavedState = false
+        managed.pendingSleepClose?.let { mainHandler.removeCallbacks(it) }
+        val fallback = Runnable { finishSleepClose(managed, s) }
+        managed.pendingSleepClose = fallback
+        mainHandler.postDelayed(fallback, SLEEP_FLUSH_TIMEOUT_MS)
         try {
-            s.flushSessionState()
             s.setActive(false)
-            // Delay close slightly so async onSessionStateChange can capture flushed state
-            mainHandler.postDelayed({
-                try {
-                    if (s.isOpen) s.close()
-                } catch (_: Exception) {}
-            }, 250)
+            s.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
+            s.flushSessionState()
         } catch (e: Exception) {
             Log.w(TAG, "sleepTab error: ${e.message}")
-            try { s.close() } catch (_: Exception) {}
+            finishSleepClose(managed, s)
         }
     }
 
     private fun closeTab(tabId: String) {
-        val managed = sessions.remove(tabId) ?: return
+        val managed = sessions.remove(tabId)
+        blockedBatches.remove(tabId)
+        deleteSessionStateFile(tabId)
+        if (managed == null) return
+
+        managed.pendingSleepClose?.let { mainHandler.removeCallbacks(it) }
+        managed.pendingSleepClose = null
+        val closingSleep = managed.sleepClosingSession
+        managed.sleepClosingSession = null
+        if (closingSleep != null) {
+            try {
+                if (closingSleep.isOpen) closingSleep.close()
+            } catch (_: Exception) {}
+        }
+
         val closing = managed.session
         if (closing === activeMediaGeckoSession) {
             activeMediaGeckoSession = null
             activeMediaSession = null
             activeMediaTabId = null
             isMediaPlaying = false
+            abandonMediaAudioFocus()
             MediaPlaybackService.stopService(appContext)
             pipHost?.updateAutoPip(false, videoAspectWidth, videoAspectHeight)
         }
@@ -1648,7 +2744,9 @@ class GeckoEngineController(
         val builder = GeckoSessionSettings.Builder()
             .usePrivateMode(managed.isPrivate)
             .useTrackingProtection(true)
-            .suspendMediaWhenInactive(!backgroundPlayEnabled)
+            // Default to suspending media on inactive tabs so background tabs don't hold
+            // hardware MediaCodec decoders; enabled dynamically ONLY on active playing / PiP session.
+            .suspendMediaWhenInactive(true)
             .userAgentMode(
                 if (managed.desktopMode) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
                 else GeckoSessionSettings.USER_AGENT_MODE_MOBILE
@@ -1668,6 +2766,36 @@ class GeckoEngineController(
         return session
     }
 
+    private fun handleNativeScroll(tabId: String, scrollY: Int, managed: ManagedSession) {
+        if (tabId == "__glance__" || tabId != activeTabId || !autoHideChromeEnabled) {
+            managed.lastScrollY = scrollY
+            return
+        }
+        val dy = scrollY - managed.lastScrollY
+        managed.lastScrollY = scrollY
+        if (scrollY <= 16) {
+            scrollDeltaAccum = 0f
+            if (chromeHidden) {
+                chromeHidden = false
+                emitEvent(mapOf("type" to "chromeVisibility", "hidden" to false))
+            }
+            return
+        }
+        if ((dy > 0 && scrollDeltaAccum < 0f) || (dy < 0 && scrollDeltaAccum > 0f)) {
+            scrollDeltaAccum = 0f
+        }
+        scrollDeltaAccum += dy.toFloat()
+        if (!chromeHidden && scrollDeltaAccum > 28f) {
+            chromeHidden = true
+            scrollDeltaAccum = 0f
+            emitEvent(mapOf("type" to "chromeVisibility", "hidden" to true))
+        } else if (chromeHidden && scrollDeltaAccum < -18f) {
+            chromeHidden = false
+            scrollDeltaAccum = 0f
+            emitEvent(mapOf("type" to "chromeVisibility", "hidden" to false))
+        }
+    }
+
     private fun attachDelegates(session: GeckoSession, managed: ManagedSession) {
         val tabId = managed.tabId
 
@@ -1679,12 +2807,14 @@ class GeckoEngineController(
             }
 
             override fun onDeactivated(session: GeckoSession, mediaSession: MediaSession) {
-                session.sessionPictureInPicture.setKeepActive(false)
+                setSessionMediaKeepAlive(session, false)
                 if (activeMediaSession === mediaSession) {
                     activeMediaSession = null
                     activeMediaGeckoSession = null
                     activeMediaTabId = null
                     isMediaPlaying = false
+                    cancelPipPlaybackRecovery()
+                    abandonMediaAudioFocus()
                     MediaPlaybackService.stopService(appContext)
                     pipHost?.updateAutoPip(false, videoAspectWidth, videoAspectHeight)
                     emitEvent(mapOf("type" to "mediaState", "playing" to false, "title" to ""))
@@ -1717,14 +2847,22 @@ class GeckoEngineController(
             }
 
             override fun onPlay(session: GeckoSession, mediaSession: MediaSession) {
+                val prevSession = activeMediaGeckoSession
+                if (prevSession != null && prevSession !== session) {
+                    setSessionMediaKeepAlive(prevSession, false)
+                }
                 activeMediaSession = mediaSession
                 activeMediaGeckoSession = session
                 activeMediaTabId = tabId
                 isMediaPlaying = true
-                requestMediaAudioFocus()
+                lastMediaPlayingAtMs = System.currentTimeMillis()
+                cancelPipPlaybackRecovery()
+                requestMediaAudioFocus(force = false)
+                if (backgroundPlayEnabled || autoPipEnabled || isInPipMode || preparingForPip) {
+                    setSessionMediaKeepAlive(session, true)
+                }
                 if (backgroundPlayEnabled) {
                     pipHost?.ensureNotificationPermission()
-                    session.sessionPictureInPicture.setKeepActive(true)
                     MediaPlaybackService.updateNotification(
                         appContext,
                         mediaTitle.ifBlank { "Playing Media" },
@@ -1746,24 +2884,40 @@ class GeckoEngineController(
             }
 
             override fun onPause(session: GeckoSession, mediaSession: MediaSession) {
-                if (!isInPipMode) {
-                    session.sessionPictureInPicture.setKeepActive(false)
+                val wasActivelyPlaying = isMediaPlaying
+                val inPipTransition = isInPipMode || preparingForPip
+                val recentPlay = wasActivelyPlaying ||
+                    wasPlayingBeforePip ||
+                    (System.currentTimeMillis() - lastMediaPlayingAtMs < 3500L)
+                val unsolicitedPipPause = inPipTransition &&
+                    !userPausedInPip &&
+                    !audioFocusLostBySystem &&
+                    recentPlay
+
+                if (!inPipTransition) {
+                    setSessionMediaKeepAlive(session, false)
                 }
                 if (activeMediaSession === mediaSession) {
                     isMediaPlaying = false
-                    if (backgroundPlayEnabled) {
-                        MediaPlaybackService.updateNotification(
-                            appContext,
-                            mediaTitle.ifBlank { "Paused Media" },
-                            mediaArtist.ifBlank { "Aether Browser" },
-                            false
+                    if (unsolicitedPipPause) {
+                        // YouTube/GeckoView paused during PiP transition; keep session active & recover once
+                        setSessionMediaKeepAlive(session, true)
+                        schedulePipPlaybackRecovery(160L)
+                    } else {
+                        if (backgroundPlayEnabled) {
+                            MediaPlaybackService.updateNotification(
+                                appContext,
+                                mediaTitle.ifBlank { "Paused Media" },
+                                mediaArtist.ifBlank { "Aether Browser" },
+                                false
+                            )
+                        }
+                        pipHost?.updateAutoPip(
+                            if (isInPipMode) autoPipEnabled else false,
+                            videoAspectWidth,
+                            videoAspectHeight
                         )
                     }
-                    pipHost?.updateAutoPip(
-                        if (isInPipMode) autoPipEnabled else false,
-                        videoAspectWidth,
-                        videoAspectHeight
-                    )
                     emitEvent(
                         mapOf(
                             "type" to "mediaState",
@@ -1778,10 +2932,11 @@ class GeckoEngineController(
             }
 
             override fun onStop(session: GeckoSession, mediaSession: MediaSession) {
-                session.sessionPictureInPicture.setKeepActive(false)
+                setSessionMediaKeepAlive(session, false)
                 if (activeMediaSession === mediaSession) {
                     isMediaPlaying = false
                     isMediaMuted = false
+                    cancelPipPlaybackRecovery()
                     abandonMediaAudioFocus()
                     MediaPlaybackService.stopService(appContext)
                     pipHost?.updateAutoPip(false, videoAspectWidth, videoAspectHeight)
@@ -1825,11 +2980,17 @@ class GeckoEngineController(
             }
 
             override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
-                emitEvent(mapOf("type" to "navigationState", "tabId" to tabId, "canGoBack" to canGoBack))
+                if (managed.lastCanGoBack != canGoBack) {
+                    managed.lastCanGoBack = canGoBack
+                    emitEvent(mapOf("type" to "navigationState", "tabId" to tabId, "canGoBack" to canGoBack))
+                }
             }
 
             override fun onCanGoForward(session: GeckoSession, canGoForward: Boolean) {
-                emitEvent(mapOf("type" to "navigationState", "tabId" to tabId, "canGoForward" to canGoForward))
+                if (managed.lastCanGoForward != canGoForward) {
+                    managed.lastCanGoForward = canGoForward
+                    emitEvent(mapOf("type" to "navigationState", "tabId" to tabId, "canGoForward" to canGoForward))
+                }
             }
 
             override fun onLoadRequest(
@@ -1863,10 +3024,14 @@ class GeckoEngineController(
 
         session.progressDelegate = object : GeckoSession.ProgressDelegate {
             override fun onPageStart(session: GeckoSession, url: String) {
+                managed.lastScrollY = 0
+                resetChromeVisibility(tabId)
                 emitEvent(mapOf("type" to "pageStart", "tabId" to tabId, "url" to url))
             }
 
             override fun onPageStop(session: GeckoSession, success: Boolean) {
+                resetChromeVisibility(tabId)
+                flushBlockedBatchForTab(tabId)
                 emitEvent(mapOf("type" to "pageStop", "tabId" to tabId, "success" to success))
             }
 
@@ -1891,7 +3056,14 @@ class GeckoEngineController(
                 session: GeckoSession,
                 sessionState: GeckoSession.SessionState
             ) {
-                managed.savedState = sessionState
+                if (managed.sleepClosingSession === session) {
+                    persistSessionStateToDisk(tabId, sessionState)
+                    managed.hasDiskSavedState = true
+                    managed.savedState = null
+                    finishSleepClose(managed, session)
+                } else {
+                    managed.savedState = sessionState
+                }
             }
         }
 
@@ -1947,24 +3119,13 @@ class GeckoEngineController(
                 session: GeckoSession,
                 event: ContentBlocking.BlockEvent
             ) {
-                emitEvent(
-                    mapOf(
-                        "type" to "contentBlocked",
-                        "tabId" to tabId,
-                        "uri" to event.uri
-                    )
-                )
+                recordBlockedContent(tabId, event.uri, 1)
             }
         }
 
         session.scrollDelegate = object : GeckoSession.ScrollDelegate {
             override fun onScrollChanged(session: GeckoSession, scrollX: Int, scrollY: Int) {
-                if (tabId == "__glance__") return
-                val dy = scrollY - managed.lastScrollY
-                managed.lastScrollY = scrollY
-                if (kotlin.math.abs(dy) > 12) {
-                    emitEvent(mapOf("type" to "scrollChanged", "tabId" to tabId, "dy" to dy))
-                }
+                handleNativeScroll(tabId, scrollY, managed)
             }
         }
 
@@ -2049,109 +3210,202 @@ class GeckoEngineController(
         }
     }
 
-    // --- System DownloadManager Integration ---
+    // --- System DownloadManager Integration (Off-UI-Thread + BroadcastReceiver) ---
 
-    private fun enqueueSystemDownload(url: String, filename: String, mimeType: String) {
-        try {
-            val dm = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            val req = DownloadManager.Request(Uri.parse(url))
-                .setTitle(filename)
-                .setMimeType(mimeType)
-                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename)
-
-            val dmId = dm.enqueue(req)
-            val idStr = dmId.toString()
-
-            emitEvent(
-                mapOf(
-                    "type" to "downloadStarted",
-                    "id" to idStr,
-                    "filename" to filename,
-                    "url" to url,
-                    "mimeType" to mimeType
-                )
-            )
-            pollDownloadProgress(dm, dmId, idStr)
-        } catch (e: Exception) {
-            Log.e(TAG, "enqueueSystemDownload failed: ${e.message}")
+    private fun ensureDownloadReceiverRegistered() {
+        runOnMain {
+            if (downloadReceiverRegistered || isDisposed) return@runOnMain
+            try {
+                val filter = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    appContext.registerReceiver(downloadCompleteReceiver, filter, Context.RECEIVER_EXPORTED)
+                } else {
+                    @Suppress("UnspecifiedRegisterReceiverFlag")
+                    appContext.registerReceiver(downloadCompleteReceiver, filter)
+                }
+                downloadReceiverRegistered = true
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to register download receiver: ${e.message}")
+            }
         }
     }
 
-    private fun pollDownloadProgress(dm: DownloadManager, dmId: Long, idStr: String) {
-        mainHandler.postDelayed({
-            var cursor: Cursor? = null
-            try {
-                cursor = dm.query(DownloadManager.Query().setFilterById(dmId))
-                if (cursor != null && cursor.moveToFirst()) {
-                    val statusIdx = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
-                    val dlIdx = cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
-                    val totalIdx = cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
-                    val uriIdx = cursor.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI)
+    private fun unregisterDownloadReceiver() {
+        if (!downloadReceiverRegistered) return
+        downloadReceiverRegistered = false
+        try {
+            appContext.unregisterReceiver(downloadCompleteReceiver)
+        } catch (_: Exception) {}
+    }
 
-                    val status = if (statusIdx >= 0) cursor.getInt(statusIdx) else DownloadManager.STATUS_RUNNING
-                    val downloaded = if (dlIdx >= 0) cursor.getLong(dlIdx) else 0L
-                    val total = if (totalIdx >= 0) cursor.getLong(totalIdx) else -1L
-                    val localUri = if (uriIdx >= 0) cursor.getString(uriIdx) ?: "" else ""
-                    val pct = if (total > 0) ((downloaded * 100) / total).toInt().coerceIn(0, 100) else 0
+    private fun enqueueSystemDownload(url: String, filename: String, mimeType: String) {
+        if (isDisposed) return
+        ensureDownloadReceiverRegistered()
+        try {
+            ioExecutor.execute {
+                try {
+                    val dm = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                    val req = DownloadManager.Request(Uri.parse(url))
+                        .setTitle(filename)
+                        .setMimeType(mimeType)
+                        .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                        .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename)
 
-                    when (status) {
-                        DownloadManager.STATUS_SUCCESSFUL -> {
-                            val contentUri = try {
-                                dm.getUriForDownloadedFile(dmId)?.toString() ?: localUri
-                            } catch (_: Exception) {
-                                localUri
-                            }
-                            emitEvent(
-                                mapOf(
-                                    "type" to "downloadUpdated",
-                                    "id" to idStr,
-                                    "status" to "completed",
-                                    "progress" to 100,
-                                    "downloadedBytes" to downloaded,
-                                    "totalBytes" to total,
-                                    "filePath" to contentUri
-                                )
-                            )
-                        }
-                        DownloadManager.STATUS_FAILED -> {
-                            emitEvent(
-                                mapOf(
-                                    "type" to "downloadUpdated",
-                                    "id" to idStr,
-                                    "status" to "failed",
-                                    "progress" to pct
-                                )
-                            )
-                        }
-                        else -> {
-                            emitEvent(
-                                mapOf(
-                                    "type" to "downloadUpdated",
-                                    "id" to idStr,
-                                    "status" to "downloading",
-                                    "progress" to pct,
-                                    "downloadedBytes" to downloaded,
-                                    "totalBytes" to total
-                                )
-                            )
-                            pollDownloadProgress(dm, dmId, idStr)
-                        }
-                    }
-                } else {
+                    val dmId = dm.enqueue(req)
+                    val idStr = dmId.toString()
+                    activeDownloads[dmId] = idStr
+
                     emitEvent(
                         mapOf(
-                            "type" to "downloadUpdated",
+                            "type" to "downloadStarted",
                             "id" to idStr,
-                            "status" to "failed",
-                            "progress" to 0
+                            "filename" to filename,
+                            "url" to url,
+                            "mimeType" to mimeType
                         )
                     )
+                    scheduleDownloadPoll(dmId, idStr, 1000L)
+                } catch (e: Exception) {
+                    Log.e(TAG, "enqueueSystemDownload failed: ${e.message}")
                 }
-            } catch (_: Exception) {
-            } finally {
-                cursor?.close()
             }
-        }, 700)
+        } catch (_: Exception) {}
+    }
+
+    private fun cancelDownloadPoll(dmId: Long) {
+        pendingDownloadPolls.remove(dmId)?.let { mainHandler.removeCallbacks(it) }
+    }
+
+    private fun scheduleDownloadPoll(dmId: Long, idStr: String, delayMs: Long) {
+        if (isDisposed || !isAppInForeground || !activeDownloads.containsKey(dmId)) return
+        cancelDownloadPoll(dmId)
+        val runnable = object : Runnable {
+            override fun run() {
+                pendingDownloadPolls.remove(dmId, this)
+                if (isDisposed || !isAppInForeground || !activeDownloads.containsKey(dmId)) return
+                try {
+                    ioExecutor.execute {
+                        querySingleDownloadOffMain(dmId, idStr, scheduleNext = true)
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+        pendingDownloadPolls[dmId] = runnable
+        mainHandler.postDelayed(runnable, delayMs)
+    }
+
+    private fun querySingleDownloadOffMain(dmId: Long, idStr: String, scheduleNext: Boolean) {
+        if (isDisposed) return
+        val dm = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return
+        var cursor: Cursor? = null
+        try {
+            cursor = dm.query(DownloadManager.Query().setFilterById(dmId))
+            if (cursor != null && cursor.moveToFirst()) {
+                val statusIdx = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                val dlIdx = cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                val totalIdx = cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                val uriIdx = cursor.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI)
+
+                val status = if (statusIdx >= 0) cursor.getInt(statusIdx) else DownloadManager.STATUS_RUNNING
+                val downloaded = if (dlIdx >= 0) cursor.getLong(dlIdx) else 0L
+                val total = if (totalIdx >= 0) cursor.getLong(totalIdx) else -1L
+                val localUri = if (uriIdx >= 0) cursor.getString(uriIdx) ?: "" else ""
+                val pct = if (total > 0) ((downloaded * 100) / total).toInt().coerceIn(0, 100) else 0
+
+                when (status) {
+                    DownloadManager.STATUS_SUCCESSFUL -> {
+                        cancelDownloadPoll(dmId)
+                        activeDownloads.remove(dmId)
+                        val contentUri = try {
+                            dm.getUriForDownloadedFile(dmId)?.toString() ?: localUri
+                        } catch (_: Exception) {
+                            localUri
+                        }
+                        emitEvent(
+                            mapOf(
+                                "type" to "downloadUpdated",
+                                "id" to idStr,
+                                "status" to "completed",
+                                "progress" to 100,
+                                "downloadedBytes" to downloaded,
+                                "totalBytes" to total,
+                                "filePath" to contentUri
+                            )
+                        )
+                    }
+                    DownloadManager.STATUS_FAILED -> {
+                        cancelDownloadPoll(dmId)
+                        activeDownloads.remove(dmId)
+                        emitEvent(
+                            mapOf(
+                                "type" to "downloadUpdated",
+                                "id" to idStr,
+                                "status" to "failed",
+                                "progress" to pct
+                            )
+                        )
+                    }
+                    DownloadManager.STATUS_PAUSED -> {
+                        cancelDownloadPoll(dmId)
+                        // Emit paused once and STOP polling immediately (ACTION_DOWNLOAD_COMPLETE
+                        // and onActivityResumed handle completion/resume with zero idle wakeups).
+                        emitEvent(
+                            mapOf(
+                                "type" to "downloadUpdated",
+                                "id" to idStr,
+                                "status" to "paused",
+                                "progress" to pct,
+                                "downloadedBytes" to downloaded,
+                                "totalBytes" to total
+                            )
+                        )
+                    }
+                    DownloadManager.STATUS_PENDING -> {
+                        emitEvent(
+                            mapOf(
+                                "type" to "downloadUpdated",
+                                "id" to idStr,
+                                "status" to "downloading",
+                                "progress" to pct,
+                                "downloadedBytes" to downloaded,
+                                "totalBytes" to total
+                            )
+                        )
+                        if (scheduleNext) {
+                            scheduleDownloadPoll(dmId, idStr, 2500L)
+                        }
+                    }
+                    else -> {
+                        emitEvent(
+                            mapOf(
+                                "type" to "downloadUpdated",
+                                "id" to idStr,
+                                "status" to "downloading",
+                                "progress" to pct,
+                                "downloadedBytes" to downloaded,
+                                "totalBytes" to total
+                            )
+                        )
+                        if (scheduleNext) {
+                            scheduleDownloadPoll(dmId, idStr, 1000L)
+                        }
+                    }
+                }
+            } else {
+                cancelDownloadPoll(dmId)
+                activeDownloads.remove(dmId)
+                emitEvent(
+                    mapOf(
+                        "type" to "downloadUpdated",
+                        "id" to idStr,
+                        "status" to "failed",
+                        "progress" to 0
+                    )
+                )
+            }
+        } catch (_: Exception) {
+        } finally {
+            cursor?.close()
+        }
     }
 }

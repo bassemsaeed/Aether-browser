@@ -131,7 +131,7 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
                     final selected = sp.id == space.id;
                     final c = Color(sp.colorValue);
                     final onC = AetherTheme.contrastOn(c);
-                    final count = ctrl.tabsInSpace(sp.id).length;
+                    final count = ctrl.tabCountInSpace(sp.id);
 
                     return GestureDetector(
                       onLongPress: () =>
@@ -350,7 +350,8 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
                   child: _query.isNotEmpty
                       ? _buildSearchResults(context, filteredTabs)
                       : viewMode == 'tree'
-                          ? _buildTreeAndFoldersView(context, space)
+                          ? _buildTreeAndFoldersView(
+                              context, space, regularTabs)
                           : viewMode == 'list'
                               ? _buildCompactReorderableList(
                                   context, allSpaceTabs, spaceColor)
@@ -436,7 +437,18 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
     Color spaceColor,
   ) {
     final ctrl = widget.controller;
+    final allFolders = ctrl.folders;
+    final folderById = <String, TabFolder>{
+      for (final f in allFolders) f.id: f,
+    };
     final rootFolders = ctrl.foldersInSpace(ctrl.activeSpaceId);
+    final folderTabCounts = <String, int>{};
+    for (final t in tabs) {
+      final fid = t.folderId;
+      if (fid != null) {
+        folderTabCounts[fid] = (folderTabCounts[fid] ?? 0) + 1;
+      }
+    }
 
     return CustomScrollView(
       physics: const BouncingScrollPhysics(),
@@ -453,8 +465,7 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
                 itemBuilder: (context, index) {
                   final f = rootFolders[index];
                   final fc = Color(f.colorValue);
-                  final count =
-                      tabs.where((t) => t.folderId == f.id).length;
+                  final count = folderTabCounts[f.id] ?? 0;
                   return DragTarget<String>(
                     onAcceptWithDetails: (details) {
                       HapticFeedback.mediumImpact();
@@ -511,6 +522,23 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
               delegate: SliverChildBuilderDelegate(
                 (context, index) {
                   final tab = tabs[index];
+                  final folder =
+                      tab.folderId != null ? folderById[tab.folderId!] : null;
+                  final card = _TabGridCard(
+                    tab: tab,
+                    isActive: tab.id == ctrl.activeTabId,
+                    spaceColor: spaceColor,
+                    folderName: folder?.name,
+                    folderColor:
+                        folder != null ? Color(folder.colorValue) : null,
+                    onTap: () {
+                      ctrl.activateTab(tab.id);
+                      Navigator.pop(context);
+                    },
+                    onClose: () => ctrl.closeTab(tab.id),
+                    onMore: () => _showTabActionsSheet(context, tab),
+                  );
+
                   return DragTarget<String>(
                     onWillAcceptWithDetails: (d) => d.data != tab.id,
                     onAcceptWithDetails: (details) {
@@ -526,50 +554,18 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
                           child: SizedBox(
                             width: 170,
                             height: 150,
-                            child: Opacity(
-                              opacity: 0.92,
-                              child: _TabGridCard(
-                                tab: tab,
-                                isActive: tab.id == ctrl.activeTabId,
-                                spaceColor: spaceColor,
-                                folderName: _folderNameFor(tab.folderId),
-                                folderColor: _folderColorFor(tab.folderId),
-                                onTap: () {},
-                                onClose: () {},
-                                onMore: () {},
-                              ),
+                            child: IgnorePointer(
+                              child: Opacity(opacity: 0.92, child: card),
                             ),
                           ),
                         ),
-                        childWhenDragging: Opacity(
-                          opacity: 0.35,
-                          child: _TabGridCard(
-                            tab: tab,
-                            isActive: tab.id == ctrl.activeTabId,
-                            spaceColor: spaceColor,
-                            folderName: _folderNameFor(tab.folderId),
-                            folderColor: _folderColorFor(tab.folderId),
-                            onTap: () {},
-                            onClose: () {},
-                            onMore: () {},
-                          ),
+                        childWhenDragging: IgnorePointer(
+                          child: Opacity(opacity: 0.35, child: card),
                         ),
                         child: AnimatedScale(
                           scale: candidates.isNotEmpty ? 1.04 : 1.0,
                           duration: const Duration(milliseconds: 120),
-                          child: _TabGridCard(
-                            tab: tab,
-                            isActive: tab.id == ctrl.activeTabId,
-                            spaceColor: spaceColor,
-                            folderName: _folderNameFor(tab.folderId),
-                            folderColor: _folderColorFor(tab.folderId),
-                            onTap: () {
-                              ctrl.activateTab(tab.id);
-                              Navigator.pop(context);
-                            },
-                            onClose: () => ctrl.closeTab(tab.id),
-                            onMore: () => _showTabActionsSheet(context, tab),
-                          ),
+                          child: card,
                         ),
                       );
                     },
@@ -583,71 +579,220 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
     );
   }
 
-  // --- Mode 2: Recursive Nested Folders & Opener Tree View ---
+  // --- Mode 2: Flattened O(T + F) Lazy Nested Folders & Opener Tree View ---
 
-  Widget _buildTreeAndFoldersView(BuildContext context, BrowserSpace space) {
+  List<_StudioTreeItem> _flattenStudioTree(
+    BrowserSpace space,
+    List<BrowserTab> regularTabs,
+  ) {
     final ctrl = widget.controller;
-    final rootFolders = ctrl.foldersInSpace(space.id, parentFolderId: null);
-    final ungroupedTabs = ctrl.activeSpaceTabs
-        .where((t) => !t.isPinned && t.folderId == null)
-        .toList();
+    final allFolders = ctrl.allFoldersInSpace(space.id);
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
-      children: [
-        ...rootFolders.map(
-          (f) => _buildFolderBranch(context, f, depth: 0),
-        ),
-        DragTarget<String>(
-          onAcceptWithDetails: (details) {
-            ctrl.moveTabToFolder(details.data, null);
-            ctrl.showBanner('Moved tab out of folder');
-          },
-          builder: (ctx, candidates, _) => Padding(
-            padding: const EdgeInsets.fromLTRB(6, 12, 6, 6),
-            child: Row(
-              children: [
-                Icon(
-                  Icons.layers_outlined,
-                  size: 16,
-                  color: candidates.isNotEmpty
-                      ? Color(space.colorValue)
-                      : Theme.of(context).colorScheme.onSurfaceVariant,
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  'Ungrouped Tabs (${ungroupedTabs.length})',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+    // Single O(F) folder index
+    final foldersByParent = <String?, List<TabFolder>>{};
+    for (final f in allFolders) {
+      (foldersByParent[f.parentFolderId] ??= <TabFolder>[]).add(f);
+    }
+
+    // Single O(T) partition by folderId
+    final tabsByFolder = <String?, List<BrowserTab>>{};
+    for (final t in regularTabs) {
+      (tabsByFolder[t.folderId] ??= <BrowserTab>[]).add(t);
+    }
+
+    final items = <_StudioTreeItem>[];
+
+    // O(K) opener-tree flattening using pre-built childrenByParent map
+    void appendOpenerTree(
+      List<BrowserTab> scopeTabs, {
+      required int folderDepth,
+      Color? folderColor,
+    }) {
+      if (scopeTabs.isEmpty) return;
+      final idsInScope = <String>{for (final t in scopeTabs) t.id};
+      final childrenByParent = <String, List<BrowserTab>>{};
+      final roots = <BrowserTab>[];
+      for (final t in scopeTabs) {
+        final pid = t.parentTabId;
+        if (pid == null || !idsInScope.contains(pid)) {
+          roots.add(t);
+        } else {
+          (childrenByParent[pid] ??= <BrowserTab>[]).add(t);
+        }
+      }
+
+      final visited = <String>{};
+      void emitNode(BrowserTab tab, int openerDepth) {
+        if (!visited.add(tab.id)) return;
+        items.add(_StudioTabNodeItem(
+          tab: tab,
+          folderDepth: folderDepth,
+          openerDepth: openerDepth,
+          folderColor: folderColor,
+        ));
+        final children = childrenByParent[tab.id];
+        if (children != null) {
+          for (final c in children) {
+            emitNode(c, (openerDepth + 1).clamp(0, 3));
+          }
+        }
+      }
+
+      for (final r in roots) {
+        emitNode(r, 0);
+      }
+      for (final remaining in scopeTabs) {
+        if (!visited.contains(remaining.id)) {
+          emitNode(remaining, 0);
+        }
+      }
+    }
+
+    void walkFolder(TabFolder folder, int depth) {
+      final directTabs = tabsByFolder[folder.id] ?? const <BrowserTab>[];
+      final childFolders = foldersByParent[folder.id] ?? const <TabFolder>[];
+      items.add(_StudioFolderHeaderItem(
+        folder: folder,
+        depth: depth,
+        directTabCount: directTabs.length,
+      ));
+      if (!folder.isCollapsed) {
+        if (directTabs.isEmpty && childFolders.isEmpty) {
+          items.add(_StudioEmptyFolderHintItem(depth: depth));
+        } else {
+          final fc = Color(folder.colorValue);
+          appendOpenerTree(
+            directTabs,
+            folderDepth: depth + 1,
+            folderColor: fc,
+          );
+          for (final cf in childFolders) {
+            walkFolder(cf, depth + 1);
+          }
+        }
+      }
+    }
+
+    for (final f in foldersByParent[null] ?? const <TabFolder>[]) {
+      walkFolder(f, 0);
+    }
+
+    final ungrouped = tabsByFolder[null] ?? const <BrowserTab>[];
+    items.add(_StudioUngroupedHeaderItem(count: ungrouped.length));
+    appendOpenerTree(ungrouped, folderDepth: 0);
+
+    return items;
+  }
+
+  Widget _buildTreeAndFoldersView(
+    BuildContext context,
+    BrowserSpace space,
+    List<BrowserTab> regularTabs,
+  ) {
+    final ctrl = widget.controller;
+    final flatItems = _flattenStudioTree(space, regularTabs);
+
+    return CustomScrollView(
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
+          sliver: SliverList.builder(
+            itemCount: flatItems.length,
+            itemBuilder: (context, index) {
+              final item = flatItems[index];
+              return switch (item) {
+                _StudioFolderHeaderItem(
+                  :final folder,
+                  :final depth,
+                  :final directTabCount,
+                ) =>
+                  _buildFolderHeaderTile(
+                    context,
+                    folder,
+                    depth: depth,
+                    directTabCount: directTabCount,
                   ),
-                ),
-              ],
-            ),
+                _StudioEmptyFolderHintItem(:final depth) => Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      ((depth + 1) * 14.0).clamp(16.0, 46.0),
+                      2,
+                      16,
+                      10,
+                    ),
+                    child: Text(
+                      'Drag tabs here or tap + to add',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                _StudioUngroupedHeaderItem(:final count) => DragTarget<String>(
+                    onAcceptWithDetails: (details) {
+                      ctrl.moveTabToFolder(details.data, null);
+                      ctrl.showBanner('Moved tab out of folder');
+                    },
+                    builder: (ctx, candidates, _) => Padding(
+                      padding: const EdgeInsets.fromLTRB(6, 12, 6, 6),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.layers_outlined,
+                            size: 16,
+                            color: candidates.isNotEmpty
+                                ? Color(space.colorValue)
+                                : Theme.of(context)
+                                    .colorScheme
+                                    .onSurfaceVariant,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            'Ungrouped Tabs ($count)',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                _StudioTabNodeItem(
+                  :final tab,
+                  :final folderDepth,
+                  :final openerDepth,
+                  :final folderColor,
+                ) =>
+                  _buildDraggableTabTile(
+                    context,
+                    tab,
+                    indentDepth: openerDepth,
+                    folderDepth: folderDepth,
+                    folderAccent: folderColor,
+                  ),
+              };
+            },
           ),
         ),
-        ..._buildTabTreeRows(context, ungroupedTabs, baseDepth: 0),
       ],
     );
   }
 
-  Widget _buildFolderBranch(
+  Widget _buildFolderHeaderTile(
     BuildContext context,
     TabFolder folder, {
     required int depth,
+    required int directTabCount,
   }) {
     final ctrl = widget.controller;
     final fc = Color(folder.colorValue);
     final scheme = Theme.of(context).colorScheme;
-    final childFolders =
-        ctrl.foldersInSpace(folder.spaceId, parentFolderId: folder.id);
-    final directTabs = ctrl.activeSpaceTabs
-        .where((t) => !t.isPinned && t.folderId == folder.id)
-        .toList();
 
     return Padding(
-      padding: EdgeInsets.only(left: (depth * 14.0).clamp(0.0, 32.0), bottom: 8),
+      padding: EdgeInsets.only(left: (depth * 14.0).clamp(0.0, 32.0), bottom: 6),
       child: DragTarget<String>(
         onAcceptWithDetails: (details) {
           HapticFeedback.mediumImpact();
@@ -665,191 +810,149 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
                 width: hovering ? 1.8 : 1,
               ),
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                InkWell(
-                  borderRadius: BorderRadius.circular(16),
-                  onTap: () => ctrl.toggleFolderCollapsed(folder.id),
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(10, 9, 6, 9),
-                    child: Row(
-                      children: [
-                        Icon(
-                          folder.isCollapsed
-                              ? Icons.keyboard_arrow_right_rounded
-                              : Icons.keyboard_arrow_down_rounded,
-                          size: 20,
+            child: InkWell(
+              borderRadius: BorderRadius.circular(16),
+              onTap: () => ctrl.toggleFolderCollapsed(folder.id),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(10, 9, 6, 9),
+                child: Row(
+                  children: [
+                    Icon(
+                      folder.isCollapsed
+                          ? Icons.keyboard_arrow_right_rounded
+                          : Icons.keyboard_arrow_down_rounded,
+                      size: 20,
+                      color: fc,
+                    ),
+                    const SizedBox(width: 4),
+                    Icon(
+                      folder.isCollapsed
+                          ? Icons.folder_rounded
+                          : Icons.folder_open_rounded,
+                      size: 19,
+                      color: fc,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        folder.name,
+                        style: const TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: fc.withValues(alpha: 0.15),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        '$directTabCount',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
                           color: fc,
                         ),
-                        const SizedBox(width: 4),
-                        Icon(
-                          folder.isCollapsed
-                              ? Icons.folder_rounded
-                              : Icons.folder_open_rounded,
-                          size: 19,
-                          color: fc,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            folder.name,
-                            style: const TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 7,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: fc.withValues(alpha: 0.15),
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Text(
-                            '${directTabs.length}',
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                              color: fc,
-                            ),
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: 'Add tab in folder',
-                          visualDensity: VisualDensity.compact,
-                          icon: const Icon(Icons.add_rounded, size: 18),
-                          onPressed: () async {
-                            await ctrl.createTab(
-                              folderId: folder.id,
-                              activate: true,
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Add tab in folder',
+                      visualDensity: VisualDensity.compact,
+                      icon: const Icon(Icons.add_rounded, size: 18),
+                      onPressed: () async {
+                        await ctrl.createTab(
+                          folderId: folder.id,
+                          activate: true,
+                        );
+                        if (context.mounted) Navigator.pop(context);
+                      },
+                    ),
+                    PopupMenuButton<String>(
+                      iconSize: 18,
+                      padding: EdgeInsets.zero,
+                      onSelected: (action) {
+                        switch (action) {
+                          case 'subfolder':
+                            _showFolderEditorDialog(
+                              context,
+                              parentFolderId: folder.id,
                             );
-                            if (context.mounted) Navigator.pop(context);
-                          },
+                            break;
+                          case 'rename':
+                            _showFolderEditorDialog(
+                              context,
+                              existing: folder,
+                            );
+                            break;
+                          case 'sleep':
+                            ctrl.sleepFolderTabs(folder.id);
+                            break;
+                          case 'ungroup':
+                            ctrl.deleteFolder(folder.id, closeTabs: false);
+                            break;
+                          case 'delete_all':
+                            ctrl.deleteFolder(folder.id, closeTabs: true);
+                            break;
+                        }
+                      },
+                      itemBuilder: (_) => const [
+                        PopupMenuItem(
+                          value: 'subfolder',
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(Icons.create_new_folder_outlined,
+                                size: 18),
+                            title: Text('New Nested Sub-folder'),
+                          ),
                         ),
-                        PopupMenuButton<String>(
-                          iconSize: 18,
-                          padding: EdgeInsets.zero,
-                          onSelected: (action) {
-                            switch (action) {
-                              case 'subfolder':
-                                _showFolderEditorDialog(
-                                  context,
-                                  parentFolderId: folder.id,
-                                );
-                                break;
-                              case 'rename':
-                                _showFolderEditorDialog(
-                                  context,
-                                  existing: folder,
-                                );
-                                break;
-                              case 'sleep':
-                                ctrl.sleepFolderTabs(folder.id);
-                                break;
-                              case 'ungroup':
-                                ctrl.deleteFolder(folder.id, closeTabs: false);
-                                break;
-                              case 'delete_all':
-                                ctrl.deleteFolder(folder.id, closeTabs: true);
-                                break;
-                            }
-                          },
-                          itemBuilder: (_) => const [
-                            PopupMenuItem(
-                              value: 'subfolder',
-                              child: ListTile(
-                                dense: true,
-                                contentPadding: EdgeInsets.zero,
-                                leading: Icon(Icons.create_new_folder_outlined,
-                                    size: 18),
-                                title: Text('New Nested Sub-folder'),
-                              ),
-                            ),
-                            PopupMenuItem(
-                              value: 'rename',
-                              child: ListTile(
-                                dense: true,
-                                contentPadding: EdgeInsets.zero,
-                                leading: Icon(Icons.edit_outlined, size: 18),
-                                title: Text('Rename / Color'),
-                              ),
-                            ),
-                            PopupMenuItem(
-                              value: 'sleep',
-                              child: ListTile(
-                                dense: true,
-                                contentPadding: EdgeInsets.zero,
-                                leading: Icon(Icons.bedtime_outlined, size: 18),
-                                title: Text('Sleep Folder Tabs'),
-                              ),
-                            ),
-                            PopupMenuItem(
-                              value: 'ungroup',
-                              child: ListTile(
-                                dense: true,
-                                contentPadding: EdgeInsets.zero,
-                                leading: Icon(Icons.folder_off_outlined, size: 18),
-                                title: Text('Ungroup (Keep Tabs)'),
-                              ),
-                            ),
-                            PopupMenuItem(
-                              value: 'delete_all',
-                              child: ListTile(
-                                dense: true,
-                                contentPadding: EdgeInsets.zero,
-                                leading: Icon(Icons.delete_outline,
-                                    size: 18, color: Colors.redAccent),
-                                title: Text('Close Folder & Tabs'),
-                              ),
-                            ),
-                          ],
+                        PopupMenuItem(
+                          value: 'rename',
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(Icons.edit_outlined, size: 18),
+                            title: Text('Rename / Color'),
+                          ),
+                        ),
+                        PopupMenuItem(
+                          value: 'sleep',
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(Icons.bedtime_outlined, size: 18),
+                            title: Text('Sleep Folder Tabs'),
+                          ),
+                        ),
+                        PopupMenuItem(
+                          value: 'ungroup',
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(Icons.folder_off_outlined, size: 18),
+                            title: Text('Ungroup (Keep Tabs)'),
+                          ),
+                        ),
+                        PopupMenuItem(
+                          value: 'delete_all',
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(Icons.delete_outline,
+                                size: 18, color: Colors.redAccent),
+                            title: Text('Close Folder & Tabs'),
+                          ),
                         ),
                       ],
                     ),
-                  ),
+                  ],
                 ),
-                if (!folder.isCollapsed) ...[
-                  if (directTabs.isEmpty && childFolders.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                      child: Text(
-                        'Drag tabs here or tap + to add',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: scheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                  if (directTabs.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
-                      child: Column(
-                        children: _buildTabTreeRows(
-                          context,
-                          directTabs,
-                          baseDepth: 0,
-                        ),
-                      ),
-                    ),
-                  if (childFolders.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
-                      child: Column(
-                        children: childFolders
-                            .map((cf) => _buildFolderBranch(
-                                  context,
-                                  cf,
-                                  depth: depth + 1,
-                                ))
-                            .toList(),
-                      ),
-                    ),
-                ],
-              ],
+              ),
             ),
           );
         },
@@ -857,53 +960,22 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
     );
   }
 
-  /// Renders parent->child opener tree hierarchy cleanly with indentation.
-  List<Widget> _buildTabTreeRows(
-    BuildContext context,
-    List<BrowserTab> tabs, {
-    required int baseDepth,
-  }) {
-    final idsInScope = tabs.map((t) => t.id).toSet();
-    final roots = tabs
-        .where((t) =>
-            t.parentTabId == null || !idsInScope.contains(t.parentTabId))
-        .toList();
-
-    final widgets = <Widget>[];
-    final visited = <String>{};
-
-    void emitNode(BrowserTab tab, int depth) {
-      if (!visited.add(tab.id)) return;
-      widgets.add(_buildDraggableTabTile(context, tab, indentDepth: depth));
-      final children = tabs.where((c) => c.parentTabId == tab.id);
-      for (final c in children) {
-        emitNode(c, (depth + 1).clamp(0, 3));
-      }
-    }
-
-    for (final r in roots) {
-      emitNode(r, baseDepth);
-    }
-    for (final remaining in tabs) {
-      if (!visited.contains(remaining.id)) {
-        emitNode(remaining, baseDepth);
-      }
-    }
-    return widgets;
-  }
-
   Widget _buildDraggableTabTile(
     BuildContext context,
     BrowserTab tab, {
     int indentDepth = 0,
+    int folderDepth = 0,
+    Color? folderAccent,
   }) {
     final ctrl = widget.controller;
     final isActive = tab.id == ctrl.activeTabId;
     final spaceColor = Color(ctrl.activeSpace.colorValue);
     final scheme = Theme.of(context).colorScheme;
+    final leftIndent =
+        (folderDepth * 14.0).clamp(0.0, 32.0) + indentDepth * 18.0;
 
     final tile = Container(
-      margin: EdgeInsets.only(left: indentDepth * 18.0, bottom: 5),
+      margin: EdgeInsets.only(left: leftIndent, bottom: 5),
       decoration: BoxDecoration(
         color: isActive
             ? spaceColor.withValues(alpha: 0.16)
@@ -912,7 +984,7 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
         border: Border.all(
           color: isActive
               ? spaceColor
-              : scheme.outlineVariant.withValues(alpha: 0.4),
+              : (folderAccent ?? scheme.outlineVariant).withValues(alpha: 0.4),
         ),
       ),
       child: Material(
@@ -1041,6 +1113,9 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
     Color spaceColor,
   ) {
     final ctrl = widget.controller;
+    final folderNames = <String, String>{
+      for (final f in ctrl.folders) f.id: f.name,
+    };
     return ReorderableListView.builder(
       buildDefaultDragHandles: false,
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
@@ -1053,7 +1128,8 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
         final tab = tabs[index];
         final isActive = tab.id == ctrl.activeTabId;
         final scheme = Theme.of(context).colorScheme;
-        final folderName = _folderNameFor(tab.folderId);
+        final folderName =
+            tab.folderId != null ? folderNames[tab.folderId!] : null;
 
         return Dismissible(
           key: ValueKey('compact_${tab.id}'),
@@ -1170,22 +1246,6 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
       itemCount: tabs.length,
       itemBuilder: (ctx, i) => _buildDraggableTabTile(ctx, tabs[i]),
     );
-  }
-
-  String? _folderNameFor(String? folderId) {
-    if (folderId == null) return null;
-    for (final f in widget.controller.folders) {
-      if (f.id == folderId) return f.name;
-    }
-    return null;
-  }
-
-  Color? _folderColorFor(String? folderId) {
-    if (folderId == null) return null;
-    for (final f in widget.controller.folders) {
-      if (f.id == folderId) return Color(f.colorValue);
-    }
-    return null;
   }
 
   // --- Action Sheets & Dialogs ---
@@ -1803,4 +1863,42 @@ class _TabGridCard extends StatelessWidget {
       ),
     );
   }
+}
+
+sealed class _StudioTreeItem {
+  const _StudioTreeItem();
+}
+
+class _StudioFolderHeaderItem extends _StudioTreeItem {
+  const _StudioFolderHeaderItem({
+    required this.folder,
+    required this.depth,
+    required this.directTabCount,
+  });
+  final TabFolder folder;
+  final int depth;
+  final int directTabCount;
+}
+
+class _StudioEmptyFolderHintItem extends _StudioTreeItem {
+  const _StudioEmptyFolderHintItem({required this.depth});
+  final int depth;
+}
+
+class _StudioUngroupedHeaderItem extends _StudioTreeItem {
+  const _StudioUngroupedHeaderItem({required this.count});
+  final int count;
+}
+
+class _StudioTabNodeItem extends _StudioTreeItem {
+  const _StudioTabNodeItem({
+    required this.tab,
+    required this.folderDepth,
+    required this.openerDepth,
+    this.folderColor,
+  });
+  final BrowserTab tab;
+  final int folderDepth;
+  final int openerDepth;
+  final Color? folderColor;
 }

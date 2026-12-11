@@ -50,7 +50,7 @@ class _ShieldBoostSheetState extends State<ShieldBoostSheet> {
               18,
               12,
               18,
-              MediaQuery.of(context).viewInsets.bottom + 18,
+              MediaQuery.viewInsetsOf(context).bottom + 18,
             ),
             child: SingleChildScrollView(
               child: Column(

@@ -6,6 +6,11 @@ import '../widgets/glass_surface.dart';
 import '../widgets/site_favicon.dart';
 
 /// Zen Floating Frosted Glass URL, Search Engine Switcher & Slash Command Bar.
+/// - Computes suggestions only when input or search engine changes (never in `build()`).
+/// - Isolates the Search Engine strip so typing never rebuilds its 7 `SiteFavicon`s.
+/// - Uses bounded-height `ListView.builder(itemExtent: 56)` (no `shrinkWrap: true`).
+/// - Handles IME keyboard insets internally via `MediaQuery.viewInsetsOf(context)`
+///   so opening Omnibox never resizes the underlying `GeckoViewport`.
 class OmniboxOverlay extends StatefulWidget {
   const OmniboxOverlay({
     super.key,
@@ -25,12 +30,21 @@ class OmniboxOverlay extends StatefulWidget {
 class _OmniboxOverlayState extends State<OmniboxOverlay> {
   late final TextEditingController _textCtrl;
   final FocusNode _focusNode = FocusNode();
+  late final ValueNotifier<List<OmniboxSuggestion>> _suggestionsNotifier;
+  late final ValueNotifier<String> _engineIdNotifier;
 
   @override
   void initState() {
     super.initState();
     final tab = widget.controller.activeTab;
-    _textCtrl = TextEditingController(text: tab.isHomePage ? '' : tab.url);
+    final initialText = tab.isHomePage ? '' : tab.url;
+    _textCtrl = TextEditingController(text: initialText);
+    _engineIdNotifier = ValueNotifier<String>(
+      widget.controller.settings.searchEngineId,
+    );
+    _suggestionsNotifier = ValueNotifier<List<OmniboxSuggestion>>(
+      widget.controller.getSuggestions(initialText),
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _focusNode.requestFocus();
@@ -45,9 +59,16 @@ class _OmniboxOverlayState extends State<OmniboxOverlay> {
 
   @override
   void dispose() {
+    _suggestionsNotifier.dispose();
+    _engineIdNotifier.dispose();
     _textCtrl.dispose();
     _focusNode.dispose();
     super.dispose();
+  }
+
+  void _refreshSuggestions([String? input]) {
+    final query = input ?? _textCtrl.text;
+    _suggestionsNotifier.value = widget.controller.getSuggestions(query);
   }
 
   void _submit(String input) {
@@ -93,20 +114,44 @@ class _OmniboxOverlayState extends State<OmniboxOverlay> {
       text: next,
       selection: TextSelection.collapsed(offset: start + token.length),
     );
-    setState(() {});
+    _refreshSuggestions(next);
   }
+
+  void _handleSelectEngine(String engineId) {
+    widget.controller.selectSearchEngine(engineId);
+    _engineIdNotifier.value = engineId;
+    _refreshSuggestions();
+  }
+
+  void _handleGlanceTap() => _openInGlance(_textCtrl.text);
+
+  void _handleSlashTap() {
+    _textCtrl.value = const TextEditingValue(
+      text: '/',
+      selection: TextSelection.collapsed(offset: 1),
+    );
+    _refreshSuggestions('/');
+  }
+
+  Future<void> _handlePasteAndGo() async {
+    final data = await Clipboard.getData('text/plain');
+    if (!mounted) return;
+    final txt = data?.text?.trim() ?? '';
+    if (txt.isNotEmpty) _submit(txt);
+  }
+
+  void _handleInsertDotCom() => _insertToken('.com');
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
     final space = widget.controller.activeSpace;
     final spaceColor = Color(space.colorValue);
     final accentText = isDark
         ? spaceColor
         : Color.lerp(spaceColor, const Color(0xFF101828), 0.25)!;
-    final engine = widget.controller.settings.activeSearchEngine;
-    final suggestions = widget.controller.getSuggestions(_textCtrl.text);
 
     return GestureDetector(
       onTap: widget.onClose,
@@ -114,7 +159,7 @@ class _OmniboxOverlayState extends State<OmniboxOverlay> {
         color: Colors.black.withValues(alpha: isDark ? 0.56 : 0.34),
         child: SafeArea(
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+            padding: EdgeInsets.fromLTRB(14, 12, 14, bottomInset + 10),
             child: Column(
               children: [
                 Flexible(
@@ -122,7 +167,6 @@ class _OmniboxOverlayState extends State<OmniboxOverlay> {
                     onTap: () {},
                     child: GlassSurface(
                       borderRadius: BorderRadius.circular(26),
-                      blurSigma: 24,
                       borderColor: spaceColor.withValues(alpha: 0.42),
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
@@ -131,55 +175,79 @@ class _OmniboxOverlayState extends State<OmniboxOverlay> {
                             padding: const EdgeInsets.fromLTRB(14, 10, 8, 6),
                             child: Row(
                               children: [
-                                Icon(
-                                  _textCtrl.text.startsWith('/')
-                                      ? Icons.terminal_rounded
-                                      : Icons.search_rounded,
-                                  color: accentText,
-                                  size: 20,
+                                ValueListenableBuilder<TextEditingValue>(
+                                  valueListenable: _textCtrl,
+                                  builder: (_, value, _) => Icon(
+                                    value.text.startsWith('/')
+                                        ? Icons.terminal_rounded
+                                        : Icons.search_rounded,
+                                    color: accentText,
+                                    size: 20,
+                                  ),
                                 ),
                                 const SizedBox(width: 10),
                                 Expanded(
-                                  child: TextField(
-                                    controller: _textCtrl,
-                                    focusNode: _focusNode,
-                                    keyboardType: TextInputType.url,
-                                    textInputAction: TextInputAction.go,
-                                    autocorrect: false,
-                                    onChanged: (_) => setState(() {}),
-                                    onSubmitted: _submit,
-                                    decoration: InputDecoration(
-                                      filled: false,
-                                      border: InputBorder.none,
-                                      hintText:
-                                          'Search ${engine.name}, enter URL, or /cmd...',
-                                      contentPadding: EdgeInsets.zero,
-                                    ),
-                                  ),
-                                ),
-                                if (_textCtrl.text.isNotEmpty)
-                                  IconButton(
-                                    visualDensity: VisualDensity.compact,
-                                    icon: const Icon(Icons.clear_rounded,
-                                        size: 18),
-                                    onPressed: () {
-                                      _textCtrl.clear();
-                                      setState(() {});
+                                  child: ValueListenableBuilder<String>(
+                                    valueListenable: _engineIdNotifier,
+                                    builder: (_, _, _) {
+                                      final engineName = widget.controller
+                                          .settings.activeSearchEngine.name;
+                                      return TextField(
+                                        controller: _textCtrl,
+                                        focusNode: _focusNode,
+                                        keyboardType: TextInputType.url,
+                                        textInputAction: TextInputAction.go,
+                                        autocorrect: false,
+                                        onChanged: _refreshSuggestions,
+                                        onSubmitted: _submit,
+                                        decoration: InputDecoration(
+                                          filled: false,
+                                          border: InputBorder.none,
+                                          hintText:
+                                              'Search $engineName, enter URL, or /cmd...',
+                                          contentPadding: EdgeInsets.zero,
+                                        ),
+                                      );
                                     },
                                   ),
-                                if (_textCtrl.text.trim().isNotEmpty &&
-                                    !_textCtrl.text.trim().startsWith('/'))
-                                  IconButton(
-                                    tooltip: 'Quick Lookup in Glance',
-                                    visualDensity: VisualDensity.compact,
-                                    icon: Icon(
-                                      Icons.visibility_outlined,
-                                      size: 19,
-                                      color: accentText,
-                                    ),
-                                    onPressed: () =>
-                                        _openInGlance(_textCtrl.text),
-                                  ),
+                                ),
+                                ValueListenableBuilder<TextEditingValue>(
+                                  valueListenable: _textCtrl,
+                                  builder: (_, value, _) {
+                                    final text = value.text;
+                                    final trimmed = text.trim();
+                                    return Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        if (text.isNotEmpty)
+                                          IconButton(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            icon: const Icon(
+                                                Icons.clear_rounded,
+                                                size: 18),
+                                            onPressed: () {
+                                              _textCtrl.clear();
+                                              _refreshSuggestions('');
+                                            },
+                                          ),
+                                        if (trimmed.isNotEmpty &&
+                                            !trimmed.startsWith('/'))
+                                          IconButton(
+                                            tooltip: 'Quick Lookup in Glance',
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            icon: Icon(
+                                              Icons.visibility_outlined,
+                                              size: 19,
+                                              color: accentText,
+                                            ),
+                                            onPressed: _handleGlanceTap,
+                                          ),
+                                      ],
+                                    );
+                                  },
+                                ),
                                 IconButton(
                                   visualDensity: VisualDensity.compact,
                                   icon: Icon(Icons.arrow_forward_rounded,
@@ -190,166 +258,110 @@ class _OmniboxOverlayState extends State<OmniboxOverlay> {
                             ),
                           ),
                           const Divider(height: 1),
-                          // 1-Tap Search Engine Switcher Strip
-                          SizedBox(
-                            height: 42,
-                            child: ListView(
-                              scrollDirection: Axis.horizontal,
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 10),
-                              children: [
-                                ...SearchEngine.builtIn.map((e) {
-                                  final active = e.id == engine.id;
-                                  return Padding(
-                                    padding: const EdgeInsets.only(right: 6),
-                                    child: Center(
-                                      child: InkWell(
-                                        borderRadius: BorderRadius.circular(11),
-                                        onTap: () {
-                                          widget.controller
-                                              .selectSearchEngine(e.id);
-                                          setState(() {});
-                                        },
-                                        child: Container(
+                          // Isolated 1-Tap Search Engine Switcher Strip (never rebuilt while typing)
+                          ValueListenableBuilder<String>(
+                            valueListenable: _engineIdNotifier,
+                            builder: (_, engineId, _) => _SearchEngineStrip(
+                              activeEngineId: engineId,
+                              spaceColor: spaceColor,
+                              accentText: accentText,
+                              onSelectEngine: _handleSelectEngine,
+                              onGlance: _handleGlanceTap,
+                              onSlashCmd: _handleSlashTap,
+                              onPasteAndGo: _handlePasteAndGo,
+                              onInsertDotCom: _handleInsertDotCom,
+                            ),
+                          ),
+                          // Isolated Suggestions List (bounded height + fixed itemExtent, no shrinkWrap)
+                          ValueListenableBuilder<List<OmniboxSuggestion>>(
+                            valueListenable: _suggestionsNotifier,
+                            builder: (_, suggestions, _) {
+                              if (suggestions.isEmpty) {
+                                return const SizedBox.shrink();
+                              }
+                              const rowExtent = 56.0;
+                              final desiredHeight =
+                                  suggestions.length * rowExtent + 12.0;
+                              return Flexible(
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Divider(height: 1),
+                                    Flexible(
+                                      child: ConstrainedBox(
+                                        constraints: BoxConstraints(
+                                          maxHeight: desiredHeight,
+                                        ),
+                                        child: ListView.builder(
                                           padding: const EdgeInsets.symmetric(
                                             horizontal: 8,
-                                            vertical: 5,
+                                            vertical: 6,
                                           ),
-                                          decoration: BoxDecoration(
-                                            color: active
-                                                ? spaceColor.withValues(
-                                                    alpha: 0.22)
-                                                : scheme.surfaceContainerHighest
-                                                    .withValues(alpha: 0.65),
-                                            borderRadius:
-                                                BorderRadius.circular(11),
-                                            border: active
-                                                ? Border.all(
-                                                    color: accentText,
-                                                    width: 1)
-                                                : null,
-                                          ),
-                                          child: Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              SiteFavicon(
-                                                url: e.homeUrl,
-                                                fallbackText: e.badge,
-                                                accentColor: accentText,
-                                                size: 16,
-                                                borderRadius: 4,
+                                          itemExtent: rowExtent,
+                                          itemCount: suggestions.length,
+                                          itemBuilder: (context, index) {
+                                            final s = suggestions[index];
+                                            return ListTile(
+                                              dense: true,
+                                              shape: RoundedRectangleBorder(
+                                                borderRadius:
+                                                    BorderRadius.circular(12),
                                               ),
-                                              const SizedBox(width: 5),
-                                              Text(
-                                                e.name.split(' ').first,
-                                                style: TextStyle(
-                                                  fontSize: 11.5,
-                                                  fontWeight: active
-                                                      ? FontWeight.w700
-                                                      : FontWeight.w500,
-                                                  color: active
-                                                      ? accentText
-                                                      : scheme.onSurface,
+                                              leading: Icon(
+                                                _iconForType(s.type),
+                                                size: 18,
+                                                color: _colorForType(
+                                                    s.type, accentText),
+                                              ),
+                                              title: Text(
+                                                s.title,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                  fontSize: 13.5,
+                                                  fontWeight: FontWeight.w600,
                                                 ),
                                               ),
-                                            ],
-                                          ),
+                                              subtitle: Text(
+                                                s.subtitle,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                  color:
+                                                      scheme.onSurfaceVariant,
+                                                ),
+                                              ),
+                                              onTap: () {
+                                                widget.onClose();
+                                                if (s.commandId != null) {
+                                                  if (s.commandId == 'glance' &&
+                                                      s.url.isNotEmpty) {
+                                                    widget.controller
+                                                        .openGlance(s.url);
+                                                  } else {
+                                                    widget.onCommand(
+                                                        s.commandId!);
+                                                  }
+                                                } else if (s.tabId != null) {
+                                                  widget.controller
+                                                      .activateTab(s.tabId!);
+                                                } else {
+                                                  widget.controller
+                                                      .navigateCurrentTab(
+                                                          s.url);
+                                                }
+                                              },
+                                            );
+                                          },
                                         ),
                                       ),
                                     ),
-                                  );
-                                }),
-                                _HelperPill(
-                                  label: 'Glance',
-                                  onTap: () => _openInGlance(_textCtrl.text),
+                                  ],
                                 ),
-                                _HelperPill(
-                                  label: '/cmd',
-                                  onTap: () {
-                                    _textCtrl.text = '/';
-                                    _textCtrl.selection =
-                                        const TextSelection.collapsed(
-                                            offset: 1);
-                                    setState(() {});
-                                  },
-                                ),
-                                _HelperPill(
-                                  label: 'Paste & Go',
-                                  onTap: () async {
-                                    final data =
-                                        await Clipboard.getData('text/plain');
-                                    if (!mounted) return;
-                                    final txt = data?.text?.trim() ?? '';
-                                    if (txt.isNotEmpty) _submit(txt);
-                                  },
-                                ),
-                                _HelperPill(
-                                    label: '.com',
-                                    onTap: () => _insertToken('.com')),
-                              ],
-                            ),
+                              );
+                            },
                           ),
-                          if (suggestions.isNotEmpty) ...[
-                            const Divider(height: 1),
-                            Flexible(
-                              child: ListView.builder(
-                                shrinkWrap: true,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 6,
-                                ),
-                                itemCount: suggestions.length,
-                                itemBuilder: (context, index) {
-                                  final s = suggestions[index];
-                                  return ListTile(
-                                    dense: true,
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
-                                    leading: Icon(
-                                      _iconForType(s.type),
-                                      size: 18,
-                                      color: _colorForType(s.type, accentText),
-                                    ),
-                                    title: Text(
-                                      s.title,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontSize: 13.5,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                    subtitle: Text(
-                                      s.subtitle,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 11.5,
-                                        color: scheme.onSurfaceVariant,
-                                      ),
-                                    ),
-                                    onTap: () {
-                                      widget.onClose();
-                                      if (s.commandId != null) {
-                                        if (s.commandId == 'glance' &&
-                                            s.url.isNotEmpty) {
-                                          widget.controller.openGlance(s.url);
-                                        } else {
-                                          widget.onCommand(s.commandId!);
-                                        }
-                                      } else if (s.tabId != null) {
-                                        widget.controller.activateTab(s.tabId!);
-                                      } else {
-                                        widget.controller
-                                            .navigateCurrentTab(s.url);
-                                      }
-                                    },
-                                  );
-                                },
-                              ),
-                            ),
-                          ],
                         ],
                       ),
                     ),
@@ -363,7 +375,7 @@ class _OmniboxOverlayState extends State<OmniboxOverlay> {
     );
   }
 
-  IconData _iconForType(String type) {
+  static IconData _iconForType(String type) {
     switch (type) {
       case 'command':
         return Icons.terminal_rounded;
@@ -380,7 +392,7 @@ class _OmniboxOverlayState extends State<OmniboxOverlay> {
     }
   }
 
-  Color _colorForType(String type, Color spaceColor) {
+  static Color _colorForType(String type, Color spaceColor) {
     switch (type) {
       case 'command':
         return const Color(0xFFC084FC);
@@ -391,6 +403,96 @@ class _OmniboxOverlayState extends State<OmniboxOverlay> {
       default:
         return spaceColor;
     }
+  }
+}
+
+class _SearchEngineStrip extends StatelessWidget {
+  const _SearchEngineStrip({
+    required this.activeEngineId,
+    required this.spaceColor,
+    required this.accentText,
+    required this.onSelectEngine,
+    required this.onGlance,
+    required this.onSlashCmd,
+    required this.onPasteAndGo,
+    required this.onInsertDotCom,
+  });
+
+  final String activeEngineId;
+  final Color spaceColor;
+  final Color accentText;
+  final ValueChanged<String> onSelectEngine;
+  final VoidCallback onGlance;
+  final VoidCallback onSlashCmd;
+  final VoidCallback onPasteAndGo;
+  final VoidCallback onInsertDotCom;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return SizedBox(
+      height: 42,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        children: [
+          ...SearchEngine.builtIn.map((e) {
+            final active = e.id == activeEngineId;
+            return Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: Center(
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(11),
+                  onTap: () => onSelectEngine(e.id),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: active
+                          ? spaceColor.withValues(alpha: 0.22)
+                          : scheme.surfaceContainerHighest
+                              .withValues(alpha: 0.65),
+                      borderRadius: BorderRadius.circular(11),
+                      border: active
+                          ? Border.all(color: accentText, width: 1)
+                          : null,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SiteFavicon(
+                          url: e.homeUrl,
+                          fallbackText: e.badge,
+                          accentColor: accentText,
+                          size: 16,
+                          borderRadius: 4,
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          e.name.split(' ').first,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight:
+                                active ? FontWeight.w700 : FontWeight.w500,
+                            color: active ? accentText : scheme.onSurface,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }),
+          _HelperPill(label: 'Glance', onTap: onGlance),
+          _HelperPill(label: '/cmd', onTap: onSlashCmd),
+          _HelperPill(label: 'Paste & Go', onTap: onPasteAndGo),
+          _HelperPill(label: '.com', onTap: onInsertDotCom),
+        ],
+      ),
+    );
   }
 }
 
@@ -416,7 +518,8 @@ class _HelperPill extends StatelessWidget {
             ),
             child: Text(
               label,
-              style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+              style:
+                  const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
             ),
           ),
         ),

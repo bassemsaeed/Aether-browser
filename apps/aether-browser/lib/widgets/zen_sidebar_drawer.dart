@@ -56,8 +56,66 @@ class _ZenSidebarDrawerState extends State<ZenSidebarDrawer> {
     }
   }
 
+  List<_ZenSidebarItem> _buildFlatItems({
+    required List<BrowserTab> pinnedTabs,
+    required Map<String?, List<TabFolder>> foldersByParent,
+    required Map<String?, List<BrowserTab>> unpinnedByFolder,
+    required List<BrowserTab> ungroupedTabs,
+  }) {
+    final items = <_ZenSidebarItem>[];
+
+    if (pinnedTabs.isNotEmpty) {
+      items.add(const _ZenSectionHeaderItem('PINNED'));
+      for (final tab in pinnedTabs) {
+        items.add(_ZenTabRowItem(tab: tab, depth: 0));
+      }
+    }
+
+    final rootFolders = foldersByParent[null] ?? const <TabFolder>[];
+    if (rootFolders.isNotEmpty || pinnedTabs.isNotEmpty) {
+      items.add(const _ZenSpacerItem(4));
+    }
+
+    void walkFolder(TabFolder folder, int depth) {
+      final directTabs =
+          unpinnedByFolder[folder.id] ?? const <BrowserTab>[];
+      items.add(_ZenFolderHeaderItem(
+        folder: folder,
+        depth: depth,
+        directTabCount: directTabs.length,
+      ));
+      if (!folder.isCollapsed) {
+        final fc = Color(folder.colorValue);
+        for (final tab in directTabs) {
+          items.add(_ZenTabRowItem(
+            tab: tab,
+            depth: depth + 1,
+            folderAccent: fc,
+          ));
+        }
+        final children = foldersByParent[folder.id] ?? const <TabFolder>[];
+        for (final cf in children) {
+          walkFolder(cf, depth + 1);
+        }
+      }
+    }
+
+    for (final f in rootFolders) {
+      walkFolder(f, 0);
+    }
+
+    items.add(const _ZenDividerToolbarItem());
+    for (final tab in ungroupedTabs) {
+      items.add(_ZenTabRowItem(tab: tab, depth: 0));
+    }
+    items.add(_ZenUngroupedDropZoneItem(isEmpty: ungroupedTabs.isEmpty));
+
+    return items;
+  }
+
   @override
   Widget build(BuildContext context) {
+    final screenWidth = MediaQuery.sizeOf(context).width;
     return ListenableBuilder(
       listenable: widget.controller,
       builder: (context, _) {
@@ -73,715 +131,735 @@ class _ZenSidebarDrawerState extends State<ZenSidebarDrawer> {
 
         final essentials = ctrl.essentialTabs;
         final spaceTabs = ctrl.activeSpaceTabs;
+        final allFolders = ctrl.allFoldersInSpace(space.id);
         final q = _searchCtrl.text.trim().toLowerCase();
 
-        final pinnedTabs = spaceTabs
-            .where((t) =>
-                t.isPinned &&
-                (q.isEmpty ||
-                    t.displayTitle.toLowerCase().contains(q) ||
-                    t.url.toLowerCase().contains(q)))
-            .toList();
-        final ungroupedTabs = spaceTabs
-            .where((t) =>
-                !t.isPinned &&
-                t.folderId == null &&
-                (q.isEmpty ||
-                    t.displayTitle.toLowerCase().contains(q) ||
-                    t.url.toLowerCase().contains(q)))
-            .toList();
-        final rootFolders = ctrl.foldersInSpace(space.id, parentFolderId: null);
+        // Single O(T) partition into pinned, ungrouped, and per-folder lists
+        final pinnedTabs = <BrowserTab>[];
+        final unpinnedByFolder = <String?, List<BrowserTab>>{};
+        for (final t in spaceTabs) {
+          if (q.isNotEmpty &&
+              !t.displayTitle.toLowerCase().contains(q) &&
+              !t.url.toLowerCase().contains(q)) {
+            continue;
+          }
+          if (t.isPinned) {
+            pinnedTabs.add(t);
+          } else {
+            (unpinnedByFolder[t.folderId] ??= <BrowserTab>[]).add(t);
+          }
+        }
+        final ungroupedTabs = unpinnedByFolder[null] ?? const <BrowserTab>[];
+
+        // Single O(F) folder tree index
+        final foldersByParent = <String?, List<TabFolder>>{};
+        for (final f in allFolders) {
+          (foldersByParent[f.parentFolderId] ??= <TabFolder>[]).add(f);
+        }
+
+        final flatItems = locked
+            ? const <_ZenSidebarItem>[]
+            : _buildFlatItems(
+                pinnedTabs: pinnedTabs,
+                foldersByParent: foldersByParent,
+                unpinnedByFolder: unpinnedByFolder,
+                ungroupedTabs: ungroupedTabs,
+              );
+
         final drawerRadius = ctrl.settings.sidebarOnRight
             ? const BorderRadius.horizontal(left: Radius.circular(24))
             : const BorderRadius.horizontal(right: Radius.circular(24));
 
         return Drawer(
-          width: (MediaQuery.of(context).size.width * 0.80).clamp(272.0, 336.0),
+          width: (screenWidth * 0.80).clamp(272.0, 336.0),
           backgroundColor: Colors.transparent,
           elevation: 0,
           shape: RoundedRectangleBorder(borderRadius: drawerRadius),
-          child: ClipRRect(
-            borderRadius: drawerRadius,
-            child: Container(
-              decoration: BoxDecoration(
-                gradient: AetherTheme.workspaceGradient(
-                  space,
-                  brightness,
-                  oled: isOled,
-                ),
-                border: Border(
-                  right: ctrl.settings.sidebarOnRight
-                      ? BorderSide.none
-                      : BorderSide(
-                          color: isDark
-                              ? Colors.white.withValues(alpha: 0.14)
-                              : Colors.black.withValues(alpha: 0.10),
-                        ),
-                  left: ctrl.settings.sidebarOnRight
-                      ? BorderSide(
-                          color: isDark
-                              ? Colors.white.withValues(alpha: 0.14)
-                              : Colors.black.withValues(alpha: 0.10),
-                        )
-                      : BorderSide.none,
-                ),
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: drawerRadius,
+              gradient: AetherTheme.workspaceGradient(
+                space,
+                brightness,
+                oled: isOled,
               ),
-              child: SafeArea(
-                child: Column(
-                  children: [
-                      // Top Calm Workspace Header
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(14, 10, 8, 6),
-                        child: Row(
-                          children: [
-                            Container(
-                              width: 30,
-                              height: 30,
-                              decoration: BoxDecoration(
-                                color: spaceColor.withValues(alpha: 0.18),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: Icon(
-                                AetherTheme.iconForSpace(space.iconKey),
-                                size: 16,
-                                color: spaceColor,
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
+              border: Border(
+                right: ctrl.settings.sidebarOnRight
+                    ? BorderSide.none
+                    : BorderSide(
+                        color: isDark
+                            ? Colors.white.withValues(alpha: 0.14)
+                            : Colors.black.withValues(alpha: 0.10),
+                      ),
+                left: ctrl.settings.sidebarOnRight
+                    ? BorderSide(
+                        color: isDark
+                            ? Colors.white.withValues(alpha: 0.14)
+                            : Colors.black.withValues(alpha: 0.10),
+                      )
+                    : BorderSide.none,
+              ),
+            ),
+            child: SafeArea(
+              child: Column(
+                children: [
+                  // Top Calm Workspace Header
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 10, 8, 6),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 30,
+                          height: 30,
+                          decoration: BoxDecoration(
+                            color: spaceColor.withValues(alpha: 0.18),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Icon(
+                            AetherTheme.iconForSpace(space.iconKey),
+                            size: 16,
+                            color: spaceColor,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
                                 children: [
-                                  Row(
-                                    children: [
-                                      Flexible(
-                                        child: Text(
-                                          space.name,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            fontSize: 15.5,
-                                            fontWeight: FontWeight.w700,
-                                            letterSpacing: -0.3,
-                                          ),
-                                        ),
+                                  Flexible(
+                                    child: Text(
+                                      space.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 15.5,
+                                        fontWeight: FontWeight.w700,
+                                        letterSpacing: -0.3,
                                       ),
-                                      if (space.useContainerIsolation &&
-                                          !space.isPrivate)
-                                        Padding(
-                                          padding: const EdgeInsets.only(left: 5),
-                                          child: Tooltip(
-                                            message:
-                                                'Container-isolated cookies',
-                                            child: Icon(
-                                              Icons.inventory_2_outlined,
-                                              size: 13,
-                                              color: spaceColor
-                                                  .withValues(alpha: 0.8),
-                                            ),
-                                          ),
-                                        ),
-                                      if (space.isLocked)
-                                        Padding(
-                                          padding: const EdgeInsets.only(left: 4),
-                                          child: Icon(
-                                            locked
-                                                ? Icons.lock_rounded
-                                                : Icons.lock_open_rounded,
-                                            size: 13,
-                                            color: spaceColor,
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                  Text(
-                                    '${ctrl.warmTabCount} warm · ${ctrl.sleepingTabCount} unloaded',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      color: scheme.onSurfaceVariant,
                                     ),
                                   ),
+                                  if (space.useContainerIsolation &&
+                                      !space.isPrivate)
+                                    Padding(
+                                      padding: const EdgeInsets.only(left: 5),
+                                      child: Tooltip(
+                                        message: 'Container-isolated cookies',
+                                        child: Icon(
+                                          Icons.inventory_2_outlined,
+                                          size: 13,
+                                          color:
+                                              spaceColor.withValues(alpha: 0.8),
+                                        ),
+                                      ),
+                                    ),
+                                  if (space.isLocked)
+                                    Padding(
+                                      padding: const EdgeInsets.only(left: 4),
+                                      child: Icon(
+                                        locked
+                                            ? Icons.lock_rounded
+                                            : Icons.lock_open_rounded,
+                                        size: 13,
+                                        color: spaceColor,
+                                      ),
+                                    ),
                                 ],
                               ),
-                            ),
-                            IconButton(
-                              visualDensity: VisualDensity.compact,
-                              tooltip: 'Search tabs',
-                              icon: Icon(
-                                _showSearch
-                                    ? Icons.search_off_rounded
-                                    : Icons.search_rounded,
-                                size: 19,
+                              Text(
+                                '${ctrl.warmTabCount} warm · ${ctrl.sleepingTabCount} unloaded',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: scheme.onSurfaceVariant,
+                                ),
                               ),
-                              onPressed: () {
-                                setState(() {
-                                  _showSearch = !_showSearch;
-                                  if (!_showSearch) _searchCtrl.clear();
-                                });
-                              },
-                            ),
-                            IconButton(
-                              visualDensity: VisualDensity.compact,
-                              tooltip: 'Visual Grid & All Views',
-                              icon: const Icon(Icons.grid_view_rounded, size: 18),
-                              onPressed: () {
-                                _closeDrawer(context);
-                                widget.onOpenFullTabGrid();
-                              },
-                            ),
-                            IconButton(
-                              visualDensity: VisualDensity.compact,
-                              tooltip: 'Compact Mode',
-                              icon: Icon(
-                                ctrl.settings.compactMode
-                                    ? Icons.fullscreen_exit_rounded
-                                    : Icons.fullscreen_rounded,
-                                size: 19,
-                                color: ctrl.settings.compactMode
-                                    ? spaceColor
-                                    : null,
-                              ),
-                              onPressed: () {
-                                ctrl.toggleCompactMode();
-                                _closeDrawer(context);
-                              },
-                            ),
-                          ],
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          tooltip: 'Search tabs',
+                          icon: Icon(
+                            _showSearch
+                                ? Icons.search_off_rounded
+                                : Icons.search_rounded,
+                            size: 19,
+                          ),
+                          onPressed: () {
+                            setState(() {
+                              _showSearch = !_showSearch;
+                              if (!_showSearch) _searchCtrl.clear();
+                            });
+                          },
+                        ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          tooltip: 'Visual Grid & All Views',
+                          icon: const Icon(Icons.grid_view_rounded, size: 18),
+                          onPressed: () {
+                            _closeDrawer(context);
+                            widget.onOpenFullTabGrid();
+                          },
+                        ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          tooltip: 'Compact Mode',
+                          icon: Icon(
+                            ctrl.settings.compactMode
+                                ? Icons.fullscreen_exit_rounded
+                                : Icons.fullscreen_rounded,
+                            size: 19,
+                            color:
+                                ctrl.settings.compactMode ? spaceColor : null,
+                          ),
+                          onPressed: () {
+                            ctrl.toggleCompactMode();
+                            _closeDrawer(context);
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+
+                  if (_showSearch)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 2, 14, 8),
+                      child: SizedBox(
+                        height: 36,
+                        child: TextField(
+                          controller: _searchCtrl,
+                          autofocus: true,
+                          onChanged: (_) => setState(() {}),
+                          style: const TextStyle(fontSize: 13),
+                          decoration: const InputDecoration(
+                            hintText: 'Filter workspace tabs...',
+                            prefixIcon: Icon(Icons.search_rounded, size: 16),
+                            contentPadding: EdgeInsets.zero,
+                          ),
                         ),
                       ),
+                    ),
 
-                      if (_showSearch)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(14, 2, 14, 8),
-                          child: SizedBox(
-                            height: 36,
-                            child: TextField(
-                              controller: _searchCtrl,
-                              autofocus: true,
-                              onChanged: (_) => setState(() {}),
-                              style: const TextStyle(fontSize: 13),
-                              decoration: const InputDecoration(
-                                hintText: 'Filter workspace tabs...',
-                                prefixIcon:
-                                    Icon(Icons.search_rounded, size: 16),
-                                contentPadding: EdgeInsets.zero,
+                  // Unified Lazy CustomScrollView: Essentials SliverGrid + Flattened SliverList.builder
+                  Expanded(
+                    child: CustomScrollView(
+                      slivers: [
+                        if (!space.isPrivate && essentials.isNotEmpty)
+                          SliverPadding(
+                            padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+                            sliver: SliverGrid(
+                              gridDelegate:
+                                  const SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount: 4,
+                                mainAxisSpacing: 8,
+                                crossAxisSpacing: 8,
+                                childAspectRatio: 1.05,
+                              ),
+                              delegate: SliverChildBuilderDelegate(
+                                (context, index) => _buildEssentialTile(
+                                  context,
+                                  essentials[index],
+                                  spaceColor,
+                                ),
+                                childCount: essentials.length,
                               ),
                             ),
                           ),
-                        ),
-
-                      // Reorderable Global Zen Essentials Grid
-                      if (!space.isPrivate && essentials.isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-                          child: GridView.builder(
-                            shrinkWrap: true,
-                            physics: const NeverScrollableScrollPhysics(),
-                            itemCount: essentials.length,
-                            gridDelegate:
-                                const SliverGridDelegateWithFixedCrossAxisCount(
-                              crossAxisCount: 4,
-                              mainAxisSpacing: 8,
-                              crossAxisSpacing: 8,
-                              childAspectRatio: 1.05,
+                        if (locked)
+                          SliverFillRemaining(
+                            hasScrollBody: false,
+                            child: _buildLockedSpaceGate(
+                              context,
+                              space,
+                              spaceColor,
                             ),
-                            itemBuilder: (context, index) {
-                              final tab = essentials[index];
-                              final isActive = tab.id == ctrl.activeTabId;
-                              final tile = AnimatedContainer(
-                                duration: const Duration(milliseconds: 160),
-                                decoration: BoxDecoration(
-                                  color: isActive
-                                      ? spaceColor.withValues(alpha: 0.24)
-                                      : scheme.surface.withValues(alpha: 0.62),
-                                  borderRadius: BorderRadius.circular(14),
-                                  border: Border.all(
-                                    color: isActive
-                                        ? spaceColor
-                                        : scheme.outlineVariant
-                                            .withValues(alpha: 0.45),
-                                    width: isActive ? 1.5 : 0.8,
-                                  ),
-                                ),
-                                child: Stack(
-                                  alignment: Alignment.center,
-                                  children: [
-                                    Column(
-                                      mainAxisAlignment:
-                                          MainAxisAlignment.center,
-                                      children: [
-                                        SiteFavicon(
-                                          url: tab.url,
-                                          faviconUrl: tab.faviconUrl,
-                                          fallbackText: tab.monogram,
-                                          accentColor: isActive
-                                              ? spaceColor
-                                              : scheme.onSurface,
-                                          size: 24,
-                                          borderRadius: 7,
-                                        ),
-                                        const SizedBox(height: 3),
-                                        Padding(
-                                          padding: const EdgeInsets.symmetric(
-                                              horizontal: 4),
-                                          child: Text(
-                                            tab.displayTitle,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 9.5,
-                                              color: scheme.onSurfaceVariant,
-                                            ),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                    if (tab.hasDriftedFromPinned)
-                                      Positioned(
-                                        top: 4,
-                                        right: 4,
-                                        child: Container(
-                                          width: 6,
-                                          height: 6,
-                                          decoration: BoxDecoration(
-                                            color: spaceColor,
-                                            shape: BoxShape.circle,
-                                          ),
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                              );
-
-                              return DragTarget<String>(
-                                onWillAcceptWithDetails: (d) =>
-                                    d.data != tab.id,
-                                onAcceptWithDetails: (d) {
-                                  HapticFeedback.selectionClick();
-                                  ctrl.reorderTabById(d.data, tab.id);
-                                },
-                                builder: (ctx, candidates, _) {
-                                  final hovering = candidates.isNotEmpty;
-                                  return LongPressDraggable<String>(
-                                    data: tab.id,
-                                    delay: const Duration(milliseconds: 280),
-                                    feedback: Material(
-                                      color: Colors.transparent,
-                                      child: SizedBox(
-                                        width: 72,
-                                        height: 68,
-                                        child: Opacity(opacity: 0.9, child: tile),
-                                      ),
-                                    ),
-                                    childWhenDragging:
-                                        Opacity(opacity: 0.3, child: tile),
-                                    child: AnimatedScale(
-                                      scale: hovering ? 1.07 : 1.0,
-                                      duration:
-                                          const Duration(milliseconds: 120),
-                                      child: GestureDetector(
-                                        onTap: () {
-                                          ctrl.activateTab(tab.id);
-                                          _closeDrawer(context);
-                                        },
-                                        onDoubleTap: () =>
-                                            _showTabContextSheet(context, tab),
-                                        child: tile,
-                                      ),
-                                    ),
-                                  );
-                                },
-                              );
-                            },
-                          ),
-                        ),
-
-                      // Main Scrollable Workspace Tab List (or Locked Space Gate)
-                      Expanded(
-                        child: locked
-                            ? _buildLockedSpaceGate(context, space, spaceColor)
-                            : ListView(
-                                padding:
-                                    const EdgeInsets.fromLTRB(10, 2, 10, 14),
-                                children: [
-                                  // Pinned Tabs in Workspace
-                                  if (pinnedTabs.isNotEmpty) ...[
-                                    const _SectionLabel(
-                                      label: 'PINNED',
-                                      trailing: null,
-                                    ),
-                                    ...pinnedTabs.map(
-                                      (t) => _buildZenTabRow(
-                                        context,
-                                        t,
-                                        spaceColor,
-                                      ),
-                                    ),
-                                  ],
-
-                                  // Recursive Zen Tab Folders
-                                  if (rootFolders.isNotEmpty ||
-                                      pinnedTabs.isNotEmpty)
-                                    const SizedBox(height: 4),
-                                  ...rootFolders.map(
-                                    (f) => _buildZenFolderBranch(
+                          )
+                        else
+                          SliverPadding(
+                            padding: const EdgeInsets.fromLTRB(10, 2, 10, 14),
+                            sliver: SliverList.builder(
+                              itemCount: flatItems.length,
+                              itemBuilder: (context, index) {
+                                final item = flatItems[index];
+                                return switch (item) {
+                                  _ZenSectionHeaderItem(:final label) =>
+                                    _SectionLabel(label: label),
+                                  _ZenSpacerItem(:final height) =>
+                                    SizedBox(height: height),
+                                  _ZenFolderHeaderItem(
+                                    :final folder,
+                                    :final depth,
+                                    :final directTabCount,
+                                  ) =>
+                                    _buildZenFolderRow(
                                       context,
-                                      f,
+                                      folder,
+                                      depth: depth,
+                                      directTabCount: directTabCount,
+                                    ),
+                                  _ZenTabRowItem(
+                                    :final tab,
+                                    :final depth,
+                                    :final folderAccent,
+                                  ) =>
+                                    _buildZenTabRow(
+                                      context,
+                                      tab,
                                       spaceColor,
-                                      q,
-                                      depth: 0,
+                                      depth: depth,
+                                      folderAccent: folderAccent,
                                     ),
-                                  ),
-
-                                  // Zen Hairline Divider + Today / Sweep Header
-                                  Padding(
-                                    padding:
-                                        const EdgeInsets.fromLTRB(4, 8, 2, 6),
-                                    child: Row(
-                                      children: [
-                                        Expanded(
-                                          child: Divider(
-                                            color: scheme.outlineVariant
-                                                .withValues(alpha: 0.55),
-                                          ),
-                                        ),
-                                        const SizedBox(width: 8),
-                                        InkWell(
-                                          borderRadius:
-                                              BorderRadius.circular(8),
-                                          onTap: () =>
-                                              _showFolderDialog(context),
-                                          child: Padding(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 6,
-                                              vertical: 3,
-                                            ),
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                Icon(
-                                                  Icons
-                                                      .create_new_folder_outlined,
-                                                  size: 13.5,
-                                                  color:
-                                                      scheme.onSurfaceVariant,
-                                                ),
-                                                const SizedBox(width: 4),
-                                                Text(
-                                                  'Folder',
-                                                  style: TextStyle(
-                                                    fontSize: 11,
-                                                    fontWeight: FontWeight.w600,
-                                                    color:
-                                                        scheme.onSurfaceVariant,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                        ),
-                                        const SizedBox(width: 4),
-                                        InkWell(
-                                          borderRadius:
-                                              BorderRadius.circular(8),
-                                          onTap: ctrl.sweepUnpinnedTabs,
-                                          child: Padding(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 6,
-                                              vertical: 3,
-                                            ),
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                Icon(
-                                                  Icons
-                                                      .cleaning_services_outlined,
-                                                  size: 13,
-                                                  color:
-                                                      scheme.onSurfaceVariant,
-                                                ),
-                                                const SizedBox(width: 4),
-                                                Text(
-                                                  'Sweep',
-                                                  style: TextStyle(
-                                                    fontSize: 11,
-                                                    fontWeight: FontWeight.w600,
-                                                    color:
-                                                        scheme.onSurfaceVariant,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                        ),
-                                      ],
+                                  _ZenDividerToolbarItem() =>
+                                    _buildDividerAndNewTabHeader(
+                                      context,
+                                      space,
+                                      spaceColor,
                                     ),
-                                  ),
-
-                                  // + New Tab Zen Action Row
-                                  InkWell(
-                                    borderRadius: BorderRadius.circular(12),
-                                    onTap: () async {
-                                      await ctrl.createTab(activate: true);
-                                      if (context.mounted) {
-                                        _closeDrawer(context);
-                                      }
-                                    },
-                                    child: Padding(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 10,
-                                        vertical: 9,
-                                      ),
-                                      child: Row(
-                                        children: [
-                                          Icon(
-                                            Icons.add_rounded,
-                                            size: 18,
-                                            color: spaceColor,
-                                          ),
-                                          const SizedBox(width: 10),
-                                          Text(
-                                            space.isPrivate
-                                                ? 'New Private Tab'
-                                                : 'New Tab',
-                                            style: TextStyle(
-                                              fontSize: 13.5,
-                                              fontWeight: FontWeight.w600,
-                                              color: scheme.onSurfaceVariant,
-                                            ),
-                                          ),
-                                          const Spacer(),
-                                          if (ctrl.closedTabs.isNotEmpty)
-                                            GestureDetector(
-                                              onTap: () {
-                                                ctrl.undoCloseTab();
-                                                _closeDrawer(context);
-                                              },
-                                              child: Text(
-                                                'Undo close',
-                                                style: TextStyle(
-                                                  fontSize: 11.5,
-                                                  fontWeight: FontWeight.w600,
-                                                  color: spaceColor,
-                                                ),
-                                              ),
-                                            ),
-                                        ],
-                                      ),
+                                  _ZenUngroupedDropZoneItem(:final isEmpty) =>
+                                    _buildUngroupedDropZone(
+                                      context,
+                                      spaceColor,
+                                      isEmpty: isEmpty,
                                     ),
-                                  ),
-                                  const SizedBox(height: 2),
-
-                                  // Unpinned Today Tabs (always has non-zero drop height to remove from folders!)
-                                  DragTarget<String>(
-                                    onAcceptWithDetails: (d) {
-                                      HapticFeedback.selectionClick();
-                                      ctrl.moveTabToFolder(d.data, null);
-                                    },
-                                    builder: (ctx, candidates, _) {
-                                      final hovering = candidates.isNotEmpty;
-                                      return ConstrainedBox(
-                                        constraints: const BoxConstraints(
-                                          minHeight: 56,
-                                        ),
-                                        child: Container(
-                                          decoration: hovering &&
-                                                  ungroupedTabs.isEmpty
-                                              ? BoxDecoration(
-                                                  color: spaceColor.withValues(
-                                                      alpha: 0.12),
-                                                  borderRadius:
-                                                      BorderRadius.circular(12),
-                                                  border: Border.all(
-                                                    color: spaceColor,
-                                                    width: 1.2,
-                                                  ),
-                                                )
-                                              : null,
-                                          child: Column(
-                                            children: ungroupedTabs
-                                                .map((t) => _buildZenTabRow(
-                                                      context,
-                                                      t,
-                                                      spaceColor,
-                                                    ))
-                                                .toList(),
-                                          ),
-                                        ),
-                                      );
-                                    },
-                                  ),
-                                ],
-                              ),
-                      ),
-
-                      // Bottom Utility Strip + Zen Workspace Icon Dock
-                      Container(
-                        padding: const EdgeInsets.fromLTRB(10, 6, 10, 8),
-                        decoration: BoxDecoration(
-                          border: Border(
-                            top: BorderSide(
-                              color:
-                                  scheme.outlineVariant.withValues(alpha: 0.45),
+                                };
+                              },
                             ),
                           ),
+                      ],
+                    ),
+                  ),
+
+                  // Bottom Utility Strip + Zen Workspace Icon Dock
+                  Container(
+                    padding: const EdgeInsets.fromLTRB(10, 6, 10, 8),
+                    decoration: BoxDecoration(
+                      border: Border(
+                        top: BorderSide(
+                          color: scheme.outlineVariant.withValues(alpha: 0.45),
                         ),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            // Zen Workspace Icon Dock
-                            SizedBox(
-                              height: 40,
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: ListView.separated(
-                                      scrollDirection: Axis.horizontal,
-                                      itemCount: ctrl.spaces.length + 1,
-                                      separatorBuilder: (_, _) =>
-                                          const SizedBox(width: 6),
-                                      itemBuilder: (context, index) {
-                                        if (index == ctrl.spaces.length) {
-                                          return InkWell(
+                      ),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        // Zen Workspace Icon Dock
+                        SizedBox(
+                          height: 40,
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: ListView.separated(
+                                  scrollDirection: Axis.horizontal,
+                                  itemCount: ctrl.spaces.length + 1,
+                                  separatorBuilder: (_, _) =>
+                                      const SizedBox(width: 6),
+                                  itemBuilder: (context, index) {
+                                    final spaces = ctrl.spaces;
+                                    if (index == spaces.length) {
+                                      return InkWell(
+                                        borderRadius: BorderRadius.circular(12),
+                                        onTap: () => _showSpaceDialog(context),
+                                        child: Container(
+                                          width: 36,
+                                          height: 36,
+                                          alignment: Alignment.center,
+                                          decoration: BoxDecoration(
+                                            color: scheme.surface
+                                                .withValues(alpha: 0.45),
                                             borderRadius:
                                                 BorderRadius.circular(12),
-                                            onTap: () =>
-                                                _showSpaceDialog(context),
-                                            child: Container(
-                                              width: 36,
-                                              height: 36,
-                                              alignment: Alignment.center,
-                                              decoration: BoxDecoration(
-                                                color: scheme.surface
-                                                    .withValues(alpha: 0.45),
-                                                borderRadius:
-                                                    BorderRadius.circular(12),
-                                              ),
-                                              child: const Icon(
-                                                  Icons.add_rounded,
-                                                  size: 18),
-                                            ),
-                                          );
-                                        }
-                                        final sp = ctrl.spaces[index];
-                                        final selected = sp.id == space.id;
-                                        final c = Color(sp.colorValue);
-                                        final fg = isDark
-                                            ? c
-                                            : Color.lerp(c,
-                                                const Color(0xFF101828), 0.25)!;
-                                        return GestureDetector(
-                                          onTap: () {
-                                            HapticFeedback.selectionClick();
-                                            ctrl.switchSpace(sp.id);
-                                          },
-                                          onLongPress: () => _showSpaceDialog(
-                                            context,
-                                            existing: sp,
                                           ),
-                                          child: AnimatedContainer(
-                                            duration: const Duration(
-                                                milliseconds: 180),
-                                            padding: EdgeInsets.symmetric(
-                                              horizontal: selected ? 12 : 9,
-                                            ),
-                                            alignment: Alignment.center,
-                                            decoration: BoxDecoration(
-                                              color: selected
-                                                  ? c.withValues(alpha: 0.22)
-                                                  : Colors.transparent,
-                                              borderRadius:
-                                                  BorderRadius.circular(12),
-                                              border: selected
-                                                  ? Border.all(
-                                                      color: c.withValues(
-                                                          alpha: 0.65),
-                                                    )
-                                                  : null,
-                                            ),
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                Icon(
-                                                  AetherTheme.iconForSpace(
-                                                      sp.iconKey),
-                                                  size: 17,
-                                                  color: selected
-                                                      ? fg
-                                                      : scheme.onSurfaceVariant,
-                                                ),
-                                                if (selected) ...[
-                                                  const SizedBox(width: 6),
-                                                  Text(
-                                                    sp.name,
-                                                    style: TextStyle(
-                                                      fontSize: 12,
-                                                      fontWeight:
-                                                          FontWeight.w700,
-                                                      color: fg,
-                                                    ),
-                                                  ),
-                                                ],
-                                              ],
-                                            ),
-                                          ),
-                                        );
+                                          child: const Icon(Icons.add_rounded,
+                                              size: 18),
+                                        ),
+                                      );
+                                    }
+                                    final sp = spaces[index];
+                                    final selected = sp.id == space.id;
+                                    final c = Color(sp.colorValue);
+                                    final fg = isDark
+                                        ? c
+                                        : Color.lerp(
+                                            c, const Color(0xFF101828), 0.25)!;
+                                    return GestureDetector(
+                                      onTap: () {
+                                        HapticFeedback.selectionClick();
+                                        ctrl.switchSpace(sp.id);
                                       },
-                                    ),
-                                  ),
-                                ],
+                                      onLongPress: () => _showSpaceDialog(
+                                        context,
+                                        existing: sp,
+                                      ),
+                                      child: AnimatedContainer(
+                                        duration:
+                                            const Duration(milliseconds: 180),
+                                        padding: EdgeInsets.symmetric(
+                                          horizontal: selected ? 12 : 9,
+                                        ),
+                                        alignment: Alignment.center,
+                                        decoration: BoxDecoration(
+                                          color: selected
+                                              ? c.withValues(alpha: 0.22)
+                                              : Colors.transparent,
+                                          borderRadius:
+                                              BorderRadius.circular(12),
+                                          border: selected
+                                              ? Border.all(
+                                                  color:
+                                                      c.withValues(alpha: 0.65),
+                                                )
+                                              : null,
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(
+                                              AetherTheme.iconForSpace(
+                                                  sp.iconKey),
+                                              size: 17,
+                                              color: selected
+                                                  ? fg
+                                                  : scheme.onSurfaceVariant,
+                                            ),
+                                            if (selected) ...[
+                                              const SizedBox(width: 6),
+                                              Text(
+                                                sp.name,
+                                                style: TextStyle(
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: fg,
+                                                ),
+                                              ),
+                                            ],
+                                          ],
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
                               ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        // Calm Minimal Utility Row
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            _DockBtn(
+                              icon: Icons.bookmarks_outlined,
+                              label: 'Library',
+                              onTap: () {
+                                _closeDrawer(context);
+                                widget.onOpenLibrary();
+                              },
                             ),
-                            const SizedBox(height: 6),
-                            // Calm Minimal Utility Row
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                _DockBtn(
-                                  icon: Icons.bookmarks_outlined,
-                                  label: 'Library',
-                                  onTap: () {
-                                    _closeDrawer(context);
-                                    widget.onOpenLibrary();
-                                  },
-                                ),
-                                _DockBtn(
-                                  icon: Icons.extension_outlined,
-                                  label: 'Add-ons',
-                                  onTap: () {
-                                    _closeDrawer(context);
-                                    widget.onOpenExtensions();
-                                  },
-                                ),
-                                _DockBtn(
-                                  icon: Icons.bedtime_outlined,
-                                  label: 'Unload',
-                                  onTap: ctrl.sleepInactiveTabs,
-                                ),
-                                _DockBtn(
-                                  icon: Icons.tune_rounded,
-                                  label: 'Settings',
-                                  onTap: () {
-                                    _closeDrawer(context);
-                                    widget.onOpenSettings();
-                                  },
-                                ),
-                              ],
+                            _DockBtn(
+                              icon: Icons.extension_outlined,
+                              label: 'Add-ons',
+                              onTap: () {
+                                _closeDrawer(context);
+                                widget.onOpenExtensions();
+                              },
+                            ),
+                            _DockBtn(
+                              icon: Icons.bedtime_outlined,
+                              label: 'Unload',
+                              onTap: ctrl.sleepInactiveTabs,
+                            ),
+                            _DockBtn(
+                              icon: Icons.tune_rounded,
+                              label: 'Settings',
+                              onTap: () {
+                                _closeDrawer(context);
+                                widget.onOpenSettings();
+                              },
                             ),
                           ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildEssentialTile(
+    BuildContext context,
+    BrowserTab tab,
+    Color spaceColor,
+  ) {
+    final ctrl = widget.controller;
+    final scheme = Theme.of(context).colorScheme;
+    final isActive = tab.id == ctrl.activeTabId;
+    final tile = Container(
+      decoration: BoxDecoration(
+        color: isActive
+            ? spaceColor.withValues(alpha: 0.24)
+            : scheme.surface.withValues(alpha: 0.62),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: isActive
+              ? spaceColor
+              : scheme.outlineVariant.withValues(alpha: 0.45),
+          width: isActive ? 1.5 : 0.8,
+        ),
+      ),
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              SiteFavicon(
+                url: tab.url,
+                faviconUrl: tab.faviconUrl,
+                fallbackText: tab.monogram,
+                accentColor: isActive ? spaceColor : scheme.onSurface,
+                size: 24,
+                borderRadius: 7,
+              ),
+              const SizedBox(height: 3),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: Text(
+                  tab.displayTitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 9.5,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (tab.hasDriftedFromPinned)
+            Positioned(
+              top: 4,
+              right: 4,
+              child: Container(
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  color: spaceColor,
+                  shape: BoxShape.circle,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+
+    return DragTarget<String>(
+      onWillAcceptWithDetails: (d) => d.data != tab.id,
+      onAcceptWithDetails: (d) {
+        HapticFeedback.selectionClick();
+        ctrl.reorderTabById(d.data, tab.id);
+      },
+      builder: (ctx, candidates, _) {
+        final hovering = candidates.isNotEmpty;
+        return LongPressDraggable<String>(
+          data: tab.id,
+          delay: const Duration(milliseconds: 280),
+          feedback: Material(
+            color: Colors.transparent,
+            child: SizedBox(
+              width: 72,
+              height: 68,
+              child: Opacity(opacity: 0.9, child: tile),
+            ),
+          ),
+          childWhenDragging: Opacity(opacity: 0.3, child: tile),
+          child: AnimatedScale(
+            scale: hovering ? 1.07 : 1.0,
+            duration: const Duration(milliseconds: 120),
+            child: GestureDetector(
+              onTap: () {
+                ctrl.activateTab(tab.id);
+                _closeDrawer(context);
+              },
+              onDoubleTap: () => _showTabContextSheet(context, tab),
+              child: tile,
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildDividerAndNewTabHeader(
+    BuildContext context,
+    BrowserSpace space,
+    Color spaceColor,
+  ) {
+    final ctrl = widget.controller;
+    final scheme = Theme.of(context).colorScheme;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 8, 2, 6),
+          child: Row(
+            children: [
+              Expanded(
+                child: Divider(
+                  color: scheme.outlineVariant.withValues(alpha: 0.55),
+                ),
+              ),
+              const SizedBox(width: 8),
+              InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: () => _showFolderDialog(context),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 3,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.create_new_folder_outlined,
+                        size: 13.5,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        'Folder',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: scheme.onSurfaceVariant,
                         ),
                       ),
                     ],
                   ),
                 ),
               ),
+              const SizedBox(width: 4),
+              InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: ctrl.sweepUnpinnedTabs,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 3,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.cleaning_services_outlined,
+                        size: 13,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        'Sweep',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () async {
+            await ctrl.createTab(activate: true);
+            if (context.mounted) {
+              _closeDrawer(context);
+            }
+          },
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 10,
+              vertical: 9,
             ),
-          );
-        },
-      );
-    }
+            child: Row(
+              children: [
+                Icon(
+                  Icons.add_rounded,
+                  size: 18,
+                  color: spaceColor,
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  space.isPrivate ? 'New Private Tab' : 'New Tab',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+                const Spacer(),
+                if (ctrl.closedTabs.isNotEmpty)
+                  GestureDetector(
+                    onTap: () {
+                      ctrl.undoCloseTab();
+                      _closeDrawer(context);
+                    },
+                    child: Text(
+                      'Undo close',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: spaceColor,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 2),
+      ],
+    );
+  }
+
+  Widget _buildUngroupedDropZone(
+    BuildContext context,
+    Color spaceColor, {
+    required bool isEmpty,
+  }) {
+    final ctrl = widget.controller;
+    return DragTarget<String>(
+      onAcceptWithDetails: (d) {
+        HapticFeedback.selectionClick();
+        ctrl.moveTabToFolder(d.data, null);
+      },
+      builder: (ctx, candidates, _) {
+        final hovering = candidates.isNotEmpty;
+        return Container(
+          height: isEmpty ? 56 : 36,
+          margin: const EdgeInsets.only(top: 2),
+          decoration: hovering
+              ? BoxDecoration(
+                  color: spaceColor.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: spaceColor, width: 1.2),
+                )
+              : null,
+        );
+      },
+    );
+  }
 
   Widget _buildLockedSpaceGate(
     BuildContext context,
@@ -856,29 +934,18 @@ class _ZenSidebarDrawerState extends State<ZenSidebarDrawer> {
     );
   }
 
-  Widget _buildZenFolderBranch(
+  Widget _buildZenFolderRow(
     BuildContext context,
-    TabFolder folder,
-    Color spaceColor,
-    String query, {
+    TabFolder folder, {
     required int depth,
+    required int directTabCount,
   }) {
     final ctrl = widget.controller;
     final fc = Color(folder.colorValue);
     final scheme = Theme.of(context).colorScheme;
-    final childFolders =
-        ctrl.foldersInSpace(folder.spaceId, parentFolderId: folder.id);
-    final directTabs = ctrl.activeSpaceTabs
-        .where((t) =>
-            !t.isPinned &&
-            t.folderId == folder.id &&
-            (query.isEmpty ||
-                t.displayTitle.toLowerCase().contains(query) ||
-                t.url.toLowerCase().contains(query)))
-        .toList();
 
     return Padding(
-      padding: EdgeInsets.only(left: (depth * 10.0).clamp(0.0, 24.0), bottom: 4),
+      padding: EdgeInsets.only(left: (depth * 14.0).clamp(0.0, 36.0), bottom: 2),
       child: DragTarget<String>(
         onAcceptWithDetails: (d) {
           HapticFeedback.mediumImpact();
@@ -889,106 +956,69 @@ class _ZenSidebarDrawerState extends State<ZenSidebarDrawer> {
           final hovering = candidates.isNotEmpty;
           return Container(
             decoration: BoxDecoration(
-              color: hovering
-                  ? fc.withValues(alpha: 0.16)
-                  : Colors.transparent,
+              color:
+                  hovering ? fc.withValues(alpha: 0.16) : Colors.transparent,
               borderRadius: BorderRadius.circular(12),
               border: hovering ? Border.all(color: fc, width: 1.2) : null,
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                InkWell(
-                  borderRadius: BorderRadius.circular(11),
-                  onTap: () => ctrl.toggleFolderCollapsed(folder.id),
-                  onLongPress: () => _showFolderActions(context, folder),
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(6, 7, 4, 7),
-                    child: Row(
-                      children: [
-                        Icon(
-                          folder.isCollapsed
-                              ? Icons.chevron_right_rounded
-                              : Icons.expand_more_rounded,
+            child: InkWell(
+              borderRadius: BorderRadius.circular(11),
+              onTap: () => ctrl.toggleFolderCollapsed(folder.id),
+              onLongPress: () => _showFolderActions(context, folder),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(6, 7, 4, 7),
+                child: Row(
+                  children: [
+                    Icon(
+                      folder.isCollapsed
+                          ? Icons.chevron_right_rounded
+                          : Icons.expand_more_rounded,
+                      size: 16,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 4),
+                    Icon(
+                      folder.isCollapsed
+                          ? Icons.folder_rounded
+                          : Icons.folder_open_rounded,
+                      size: 16,
+                      color: fc,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        folder.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      '$directTabCount',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () => _showFolderActions(context, folder),
+                      child: Padding(
+                        padding: const EdgeInsets.all(3),
+                        child: Icon(
+                          Icons.more_horiz_rounded,
                           size: 16,
                           color: scheme.onSurfaceVariant,
                         ),
-                        const SizedBox(width: 4),
-                        Icon(
-                          folder.isCollapsed
-                              ? Icons.folder_rounded
-                              : Icons.folder_open_rounded,
-                          size: 16,
-                          color: fc,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            folder.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                        Text(
-                          '${directTabs.length}',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: scheme.onSurfaceVariant,
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        InkWell(
-                          borderRadius: BorderRadius.circular(8),
-                          onTap: () => _showFolderActions(context, folder),
-                          child: Padding(
-                            padding: const EdgeInsets.all(3),
-                            child: Icon(
-                              Icons.more_horiz_rounded,
-                              size: 16,
-                              color: scheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
-                  ),
+                  ],
                 ),
-                if (!folder.isCollapsed)
-                  Padding(
-                    padding: const EdgeInsets.only(left: 12),
-                    child: Container(
-                      decoration: BoxDecoration(
-                        border: Border(
-                          left: BorderSide(
-                            color: fc.withValues(alpha: 0.35),
-                            width: 1.2,
-                          ),
-                        ),
-                      ),
-                      padding: const EdgeInsets.only(left: 6),
-                      child: Column(
-                        children: [
-                          ...directTabs.map(
-                            (t) => _buildZenTabRow(context, t, spaceColor),
-                          ),
-                          ...childFolders.map(
-                            (cf) => _buildZenFolderBranch(
-                              context,
-                              cf,
-                              spaceColor,
-                              query,
-                              depth: depth + 1,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-              ],
+              ),
             ),
           );
         },
@@ -999,12 +1029,17 @@ class _ZenSidebarDrawerState extends State<ZenSidebarDrawer> {
   Widget _buildZenTabRow(
     BuildContext context,
     BrowserTab tab,
-    Color spaceColor,
-  ) {
+    Color spaceColor, {
+    int depth = 0,
+    Color? folderAccent,
+  }) {
     final ctrl = widget.controller;
     final isActive = tab.id == ctrl.activeTabId;
     final isSplit = tab.id == ctrl.splitTabId;
     final scheme = Theme.of(context).colorScheme;
+    final sleeping = tab.isSleeping;
+    // Direct color dimming replaces AnimatedOpacity (zero GPU saveLayer per row!)
+    final double dim = sleeping ? 0.56 : 1.0;
 
     final dragFeedback = Material(
       color: Colors.transparent,
@@ -1046,7 +1081,7 @@ class _ZenSidebarDrawerState extends State<ZenSidebarDrawer> {
       ),
     );
 
-    return DragTarget<String>(
+    Widget content = DragTarget<String>(
       onWillAcceptWithDetails: (d) => d.data != tab.id,
       onAcceptWithDetails: (d) {
         HapticFeedback.mediumImpact();
@@ -1054,201 +1089,201 @@ class _ZenSidebarDrawerState extends State<ZenSidebarDrawer> {
       },
       builder: (ctx, candidates, _) {
         final hovering = candidates.isNotEmpty;
-        final rowCard = AnimatedOpacity(
-          duration: const Duration(milliseconds: 160),
-          opacity: tab.isSleeping ? 0.56 : 1.0,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              AnimatedContainer(
-                duration: const Duration(milliseconds: 120),
-                height: hovering ? 4 : 0,
-                margin: EdgeInsets.symmetric(
-                  horizontal: 8,
-                  vertical: hovering ? 3 : 0,
-                ),
+        final rowCard = Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (hovering)
+              Container(
+                height: 4,
+                margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                 decoration: BoxDecoration(
                   color: spaceColor,
                   borderRadius: BorderRadius.circular(3),
                 ),
               ),
-              Container(
-                margin: const EdgeInsets.only(bottom: 4),
-                decoration: BoxDecoration(
-                  color: hovering
-                      ? spaceColor.withValues(alpha: 0.22)
-                      : isActive
-                          ? spaceColor.withValues(alpha: 0.18)
-                          : isSplit
-                              ? spaceColor.withValues(alpha: 0.10)
-                              : Colors.transparent,
+            Container(
+              margin: const EdgeInsets.only(bottom: 4),
+              decoration: BoxDecoration(
+                color: hovering
+                    ? spaceColor.withValues(alpha: 0.22)
+                    : isActive
+                        ? spaceColor.withValues(alpha: 0.18 * dim)
+                        : isSplit
+                            ? spaceColor.withValues(alpha: 0.10 * dim)
+                            : Colors.transparent,
+                borderRadius: BorderRadius.circular(12),
+                border: isActive || hovering
+                    ? Border.all(
+                        color: spaceColor.withValues(
+                          alpha: hovering ? 0.85 : 0.45 * dim,
+                        ),
+                        width: hovering ? 1.2 : 0.9,
+                      )
+                    : null,
+              ),
+              child: Material(
+                type: MaterialType.transparency,
+                child: InkWell(
                   borderRadius: BorderRadius.circular(12),
-                  border: isActive || hovering
-                      ? Border.all(
-                          color: spaceColor.withValues(
-                            alpha: hovering ? 0.85 : 0.45,
-                          ),
-                          width: hovering ? 1.2 : 0.9,
-                        )
-                      : null,
-                ),
-                child: Material(
-                  type: MaterialType.transparency,
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(12),
-                    onTap: () {
-                      ctrl.activateTab(tab.id);
-                      _closeDrawer(context);
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(4, 7, 4, 7),
-                      child: Row(
-                        children: [
-                          // Generous touch-target instant drag handle (0ms drag)
-                          Draggable<String>(
-                            data: tab.id,
-                            feedback: dragFeedback,
-                            onDragStarted: () => HapticFeedback.lightImpact(),
-                            child: SizedBox(
-                              width: 28,
-                              height: 32,
-                              child: Icon(
-                                Icons.drag_indicator_rounded,
-                                size: 17,
-                                color: scheme.onSurfaceVariant
-                                    .withValues(alpha: 0.65),
-                              ),
+                  onTap: () {
+                    ctrl.activateTab(tab.id);
+                    _closeDrawer(context);
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(4, 7, 4, 7),
+                    child: Row(
+                      children: [
+                        // Generous touch-target instant drag handle (0ms drag)
+                        Draggable<String>(
+                          data: tab.id,
+                          feedback: dragFeedback,
+                          onDragStarted: () => HapticFeedback.lightImpact(),
+                          child: SizedBox(
+                            width: 28,
+                            height: 32,
+                            child: Icon(
+                              Icons.drag_indicator_rounded,
+                              size: 17,
+                              color: scheme.onSurfaceVariant
+                                  .withValues(alpha: 0.65 * dim),
                             ),
                           ),
-                          // Crisp favicon / status badge
-                          if (!tab.isSleeping && !tab.isHomePage)
-                            SiteFavicon(
-                              url: tab.url,
-                              faviconUrl: tab.faviconUrl,
-                              fallbackText: tab.monogram,
-                              accentColor:
-                                  isActive ? spaceColor : scheme.onSurface,
-                              size: 22,
-                              borderRadius: 7,
-                            )
-                          else
-                            Container(
-                              width: 22,
-                              height: 22,
-                              alignment: Alignment.center,
-                              decoration: BoxDecoration(
-                                color: isActive
-                                    ? spaceColor.withValues(alpha: 0.25)
-                                    : scheme.surface.withValues(alpha: 0.55),
-                                borderRadius: BorderRadius.circular(7),
-                              ),
-                              child: tab.isSleeping
-                                  ? Icon(
-                                      Icons.bedtime_rounded,
-                                      size: 12,
-                                      color: scheme.onSurfaceVariant,
-                                    )
-                                  : Icon(
-                                      Icons.home_outlined,
-                                      size: 13,
-                                      color: isActive
-                                          ? spaceColor
-                                          : scheme.onSurfaceVariant,
-                                    ),
+                        ),
+                        // Crisp favicon / status badge
+                        if (!sleeping && !tab.isHomePage)
+                          SiteFavicon(
+                            url: tab.url,
+                            faviconUrl: tab.faviconUrl,
+                            fallbackText: tab.monogram,
+                            accentColor:
+                                isActive ? spaceColor : scheme.onSurface,
+                            size: 22,
+                            borderRadius: 7,
+                            opacity: dim,
+                          )
+                        else
+                          Container(
+                            width: 22,
+                            height: 22,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: isActive
+                                  ? spaceColor.withValues(alpha: 0.25 * dim)
+                                  : scheme.surface.withValues(alpha: 0.55 * dim),
+                              borderRadius: BorderRadius.circular(7),
                             ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              tab.displayTitle,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: isActive
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
-                                color: scheme.onSurface,
-                              ),
-                            ),
-                          ),
-                          if (tab.id == ctrl.mediaTabId && ctrl.isMediaPlaying)
-                            Tooltip(
-                              message: ctrl.isMediaMuted
-                                  ? 'Unmute Tab'
-                                  : 'Mute Tab',
-                              child: InkWell(
-                                borderRadius: BorderRadius.circular(8),
-                                onTap: () {
-                                  HapticFeedback.selectionClick();
-                                  ctrl.mediaControl('toggleMute');
-                                },
-                                child: Padding(
-                                  padding: const EdgeInsets.all(4),
-                                  child: Icon(
-                                    ctrl.isMediaMuted
-                                        ? Icons.volume_off_rounded
-                                        : Icons.volume_up_rounded,
-                                    size: 15.5,
-                                    color: ctrl.isMediaMuted
-                                        ? Colors.amberAccent
-                                        : const Color(0xFF10B981),
+                            child: sleeping
+                                ? Icon(
+                                    Icons.bedtime_rounded,
+                                    size: 12,
+                                    color: scheme.onSurfaceVariant
+                                        .withValues(alpha: dim),
+                                  )
+                                : Icon(
+                                    Icons.home_outlined,
+                                    size: 13,
+                                    color: isActive
+                                        ? spaceColor
+                                        : scheme.onSurfaceVariant,
                                   ),
-                                ),
-                              ),
+                          ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            tab.displayTitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight:
+                                  isActive ? FontWeight.w700 : FontWeight.w500,
+                              color: scheme.onSurface.withValues(alpha: dim),
                             ),
-                          if (isSplit)
-                            Padding(
-                              padding: const EdgeInsets.only(right: 2),
-                              child: Icon(Icons.splitscreen_rounded,
-                                  size: 13, color: spaceColor),
-                            ),
-                          if (tab.hasDriftedFromPinned)
-                            InkWell(
+                          ),
+                        ),
+                        if (tab.id == ctrl.mediaTabId && ctrl.isMediaPlaying)
+                          Tooltip(
+                            message: ctrl.isMediaMuted
+                                ? 'Unmute Tab'
+                                : 'Mute Tab',
+                            child: InkWell(
                               borderRadius: BorderRadius.circular(8),
                               onTap: () {
-                                ctrl.resetPinnedTabUrl(tab.id);
-                                _closeDrawer(context);
+                                HapticFeedback.selectionClick();
+                                ctrl.mediaControl('toggleMute');
                               },
                               child: Padding(
                                 padding: const EdgeInsets.all(4),
-                                child: Icon(Icons.replay_rounded,
-                                    size: 15, color: spaceColor),
-                              ),
-                            ),
-                          InkWell(
-                            borderRadius: BorderRadius.circular(8),
-                            onTap: () => _showTabContextSheet(context, tab),
-                            child: Padding(
-                              padding: const EdgeInsets.all(4),
-                              child: Icon(
-                                Icons.more_horiz_rounded,
-                                size: 16,
-                                color: scheme.onSurfaceVariant
-                                    .withValues(alpha: 0.78),
+                                child: Icon(
+                                  ctrl.isMediaMuted
+                                      ? Icons.volume_off_rounded
+                                      : Icons.volume_up_rounded,
+                                  size: 15.5,
+                                  color: ctrl.isMediaMuted
+                                      ? Colors.amberAccent
+                                      : const Color(0xFF10B981),
+                                ),
                               ),
                             ),
                           ),
+                        if (isSplit)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 2),
+                            child: Icon(
+                              Icons.splitscreen_rounded,
+                              size: 13,
+                              color: spaceColor.withValues(alpha: dim),
+                            ),
+                          ),
+                        if (tab.hasDriftedFromPinned)
                           InkWell(
                             borderRadius: BorderRadius.circular(8),
-                            onTap: () => ctrl.closeTab(tab.id),
+                            onTap: () {
+                              ctrl.resetPinnedTabUrl(tab.id);
+                              _closeDrawer(context);
+                            },
                             child: Padding(
                               padding: const EdgeInsets.all(4),
                               child: Icon(
-                                Icons.close_rounded,
-                                size: 16,
-                                color: scheme.onSurfaceVariant
-                                    .withValues(alpha: 0.78),
+                                Icons.replay_rounded,
+                                size: 15,
+                                color: spaceColor.withValues(alpha: dim),
                               ),
                             ),
                           ),
-                        ],
-                      ),
+                        InkWell(
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: () => _showTabContextSheet(context, tab),
+                          child: Padding(
+                            padding: const EdgeInsets.all(4),
+                            child: Icon(
+                              Icons.more_horiz_rounded,
+                              size: 16,
+                              color: scheme.onSurfaceVariant
+                                  .withValues(alpha: 0.78 * dim),
+                            ),
+                          ),
+                        ),
+                        InkWell(
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: () => ctrl.closeTab(tab.id),
+                          child: Padding(
+                            padding: const EdgeInsets.all(4),
+                            child: Icon(
+                              Icons.close_rounded,
+                              size: 16,
+                              color: scheme.onSurfaceVariant
+                                  .withValues(alpha: 0.78 * dim),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
               ),
-            ],
-          ),
+            ),
+          ],
         );
 
         // Effortless whole-row 180ms hold-and-drag reordering (no tiny target required!)
@@ -1262,6 +1297,25 @@ class _ZenSidebarDrawerState extends State<ZenSidebarDrawer> {
         );
       },
     );
+
+    if (depth > 0 && folderAccent != null) {
+      content = Padding(
+        padding: EdgeInsets.only(left: (depth * 12.0).clamp(0.0, 36.0)),
+        child: Container(
+          decoration: BoxDecoration(
+            border: Border(
+              left: BorderSide(
+                color: folderAccent.withValues(alpha: 0.35),
+                width: 1.2,
+              ),
+            ),
+          ),
+          padding: const EdgeInsets.only(left: 6),
+          child: content,
+        ),
+      );
+    }
+    return content;
   }
 
   // --- Dialogs & Action Sheets ---
@@ -1863,9 +1917,8 @@ class _ZenSidebarDrawerState extends State<ZenSidebarDrawer> {
 }
 
 class _SectionLabel extends StatelessWidget {
-  const _SectionLabel({required this.label, this.trailing});
+  const _SectionLabel({required this.label});
   final String label;
-  final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
@@ -1882,8 +1935,6 @@ class _SectionLabel extends StatelessWidget {
               color: Theme.of(context).colorScheme.onSurfaceVariant,
             ),
           ),
-          const Spacer(),
-          ?trailing,
         ],
       ),
     );
@@ -1931,4 +1982,49 @@ class _DockBtn extends StatelessWidget {
       ),
     );
   }
+}
+
+sealed class _ZenSidebarItem {
+  const _ZenSidebarItem();
+}
+
+class _ZenSectionHeaderItem extends _ZenSidebarItem {
+  const _ZenSectionHeaderItem(this.label);
+  final String label;
+}
+
+class _ZenSpacerItem extends _ZenSidebarItem {
+  const _ZenSpacerItem(this.height);
+  final double height;
+}
+
+class _ZenFolderHeaderItem extends _ZenSidebarItem {
+  const _ZenFolderHeaderItem({
+    required this.folder,
+    required this.depth,
+    required this.directTabCount,
+  });
+  final TabFolder folder;
+  final int depth;
+  final int directTabCount;
+}
+
+class _ZenTabRowItem extends _ZenSidebarItem {
+  const _ZenTabRowItem({
+    required this.tab,
+    required this.depth,
+    this.folderAccent,
+  });
+  final BrowserTab tab;
+  final int depth;
+  final Color? folderAccent;
+}
+
+class _ZenDividerToolbarItem extends _ZenSidebarItem {
+  const _ZenDividerToolbarItem();
+}
+
+class _ZenUngroupedDropZoneItem extends _ZenSidebarItem {
+  const _ZenUngroupedDropZoneItem({required this.isEmpty});
+  final bool isEmpty;
 }

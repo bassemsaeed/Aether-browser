@@ -240,6 +240,7 @@ void main() {
       expect(
         recordedEngineCalls.any((c) =>
             c.method == 'setDesktopMode' &&
+            (c.arguments as Map)['enabled'] == true &&
             (c.arguments as Map)['desktopMode'] == true),
         isTrue,
       );
@@ -596,12 +597,12 @@ void main() {
       final ctrl = BrowserController();
       await ctrl.init();
 
-      // 1. Encrypted DNS-over-HTTPS (DoH) synced on init and settings update
+      // 1. Encrypted DNS-over-HTTPS (DoH) synced via batched bootstrapEngineConfig on init and setDohConfig on update
       expect(ctrl.settings.dohProvider, 'cloudflare');
       expect(
         recordedEngineCalls.any((c) =>
-            c.method == 'setDohConfig' &&
-            (c.arguments as Map)['mode'] == 'cloudflare'),
+            c.method == 'bootstrapEngineConfig' &&
+            (c.arguments as Map)['dohMode'] == 'cloudflare'),
         isTrue,
       );
       recordedEngineCalls.clear();

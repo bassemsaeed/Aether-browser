@@ -2,9 +2,12 @@ import 'dart:ui';
 import 'package:material_ui/material_ui.dart';
 
 /// Refined, 60/120fps Apple/Zen layered glass surface.
-/// Uses zero-readback specular gradients and dual-contrast hairline borders by default
+/// Uses zero-readback pre-blended specular gradients and hairline borders by default
 /// so animations over live GeckoView and scrolling grids stay silky smooth while
 /// maintaining unmistakable visibility on pure white, pure black, and colorful pages.
+///
+/// Performance note: leave [enableBlur] `false` over live PlatformViews (GeckoView)
+/// and scrolling lists; `BackdropFilter` forces GPU readback on every frame.
 class GlassSurface extends StatelessWidget {
   const GlassSurface({
     super.key,
@@ -15,6 +18,7 @@ class GlassSurface extends StatelessWidget {
     this.width,
     this.blurSigma = 12,
     this.enableBlur = false,
+    this.clipChild = false,
     this.tintColor,
     this.borderColor,
     this.elevationShadow = true,
@@ -25,8 +29,15 @@ class GlassSurface extends StatelessWidget {
   final EdgeInsetsGeometry? padding;
   final double? height;
   final double? width;
+
+  /// Only used when [enableBlur] is `true`.
   final double blurSigma;
+
+  /// Avoid setting `true` over PlatformViews or inside scrollables.
   final bool enableBlur;
+
+  /// Set `true` only when children can visually overflow [borderRadius].
+  final bool clipChild;
   final Color? tintColor;
   final Color? borderColor;
   final bool elevationShadow;
@@ -54,22 +65,26 @@ class GlassSurface extends StatelessWidget {
         ? Colors.black.withValues(alpha: 0.16)
         : scheme.surfaceContainerHighest.withValues(alpha: 0.35);
 
+    // Pre-blend specular top/bottom sheen onto baseFill into a single gradient pass
+    // (avoids painting both BoxDecoration.color and BoxDecoration.gradient).
+    final topColor = Color.alphaBlend(topSheen, baseFill);
+    final bottomColor = Color.alphaBlend(bottomSheen, baseFill);
+
     final edgeColor = borderColor ??
         (isDark
             ? Colors.white.withValues(alpha: isOled ? 0.18 : 0.17)
             : const Color(0xFF0F172A).withValues(alpha: 0.14));
 
-    final body = Container(
+    final Widget body = Container(
       width: width,
       height: height,
       padding: padding,
       decoration: BoxDecoration(
         borderRadius: borderRadius,
-        color: baseFill,
         gradient: LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
-          colors: [topSheen, Colors.transparent, bottomSheen],
+          colors: [topColor, baseFill, bottomColor],
           stops: const [0.0, 0.36, 1.0],
         ),
         border: Border.all(color: edgeColor, width: 1.05),
@@ -80,37 +95,45 @@ class GlassSurface extends StatelessWidget {
       ),
     );
 
+    Widget content;
+    if (enableBlur) {
+      content = ClipRRect(
+        borderRadius: borderRadius,
+        child: BackdropFilter(
+          filter: ImageFilter.blur(
+            sigmaX: blurSigma,
+            sigmaY: blurSigma,
+          ),
+          child: body,
+        ),
+      );
+    } else if (clipChild) {
+      content = ClipRRect(
+        borderRadius: borderRadius,
+        clipBehavior: Clip.hardEdge,
+        child: body,
+      );
+    } else {
+      content = body;
+    }
+
+    if (!elevationShadow) {
+      return content;
+    }
+
     return DecoratedBox(
       decoration: BoxDecoration(
         borderRadius: borderRadius,
-        boxShadow: elevationShadow
-            ? [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: isDark ? 0.45 : 0.14),
-                  blurRadius: isDark ? 20 : 18,
-                  spreadRadius: -1,
-                  offset: const Offset(0, 6),
-                ),
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: isDark ? 0.22 : 0.06),
-                  blurRadius: 4,
-                  offset: const Offset(0, 1),
-                ),
-              ]
-            : null,
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.44 : 0.14),
+            blurRadius: isDark ? 18 : 16,
+            spreadRadius: -1,
+            offset: const Offset(0, 5),
+          ),
+        ],
       ),
-      child: ClipRRect(
-        borderRadius: borderRadius,
-        child: enableBlur
-            ? BackdropFilter(
-                filter: ImageFilter.blur(
-                  sigmaX: blurSigma,
-                  sigmaY: blurSigma,
-                ),
-                child: body,
-              )
-            : body,
-      ),
+      child: content,
     );
   }
 }

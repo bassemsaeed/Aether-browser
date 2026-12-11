@@ -10,20 +10,20 @@ class GeckoBridge {
   static const MethodChannel _method = MethodChannel('com.aether.browser/engine');
   static const EventChannel _events = EventChannel('com.aether.browser/events');
 
-  Stream<Map<String, dynamic>>? _eventStream;
+  Stream<Map<Object?, Object?>>? _eventStream;
 
   bool get isSupportedPlatform =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
-  Stream<Map<String, dynamic>> get events {
+  Stream<Map<Object?, Object?>> get events {
     if (!isSupportedPlatform) {
       return const Stream.empty();
     }
     _eventStream ??= _events.receiveBroadcastStream().map((event) {
-      if (event is Map) {
-        return Map<String, dynamic>.from(event);
+      if (event is Map<Object?, Object?>) {
+        return event;
       }
-      return <String, dynamic>{};
+      return const <Object?, Object?>{};
     });
     return _eventStream!;
   }
@@ -38,6 +38,39 @@ class GeckoBridge {
       debugPrint('[GeckoBridge] $method failed: $e');
       return null;
     }
+  }
+
+  Future<String?> getStorageDirectory() async {
+    return await _invoke<String>('getStorageDirectory');
+  }
+
+  Future<void> bootstrapEngineConfig({
+    required String etpLevel,
+    required bool httpsOnly,
+    required String colorScheme,
+    required String dohMode,
+    required int viewportBgColor,
+    required bool backgroundPlay,
+    required bool autoPip,
+    required bool autoHideChromeEnabled,
+    required Map<String, dynamic> coreConfig,
+  }) async {
+    await _invoke('bootstrapEngineConfig', {
+      'etpLevel': etpLevel,
+      'httpsOnly': httpsOnly,
+      'colorScheme': colorScheme,
+      'darkPreferred': colorScheme != 'light',
+      'dohMode': dohMode,
+      'viewportBgColor': viewportBgColor,
+      'backgroundPlay': backgroundPlay,
+      'autoPip': autoPip,
+      'autoHideChromeEnabled': autoHideChromeEnabled,
+      'coreConfig': coreConfig,
+    });
+  }
+
+  Future<void> setAutoHideChromeEnabled(bool enabled) async {
+    await _invoke('setAutoHideChromeEnabled', {'enabled': enabled});
   }
 
   Future<void> switchTab({
@@ -143,7 +176,11 @@ class GeckoBridge {
   }
 
   Future<void> setDesktopMode(String tabId, bool enabled) async {
-    await _invoke('setDesktopMode', {'tabId': tabId, 'desktopMode': enabled});
+    await _invoke('setDesktopMode', {
+      'tabId': tabId,
+      'enabled': enabled,
+      'desktopMode': enabled,
+    });
   }
 
   Future<void> deactivatePrimary() async {
@@ -158,8 +195,18 @@ class GeckoBridge {
     await _invoke('sleepTab', {'tabId': tabId});
   }
 
+  Future<void> sleepTabs(List<String> tabIds) async {
+    if (tabIds.isEmpty) return;
+    await _invoke('sleepTabs', {'tabIds': tabIds});
+  }
+
   Future<void> closeTab(String tabId) async {
     await _invoke('closeTab', {'tabId': tabId});
+  }
+
+  Future<void> closeTabs(List<String> tabIds) async {
+    if (tabIds.isEmpty) return;
+    await _invoke('closeTabs', {'tabIds': tabIds});
   }
 
   Future<void> setViewportVisible(bool visible) async {
@@ -204,6 +251,34 @@ class GeckoBridge {
     });
   }
 
+  Map<String, dynamic> buildCoreExtensionConfigPayload({
+    required bool adBlockEnabled,
+    required bool cosmeticAdBlock,
+    required List<String> allowlistedHosts,
+    required List<String> customFilterRules,
+    required bool forceDarkGlobal,
+    required Map<String, bool> forceDarkSites,
+    required Map<String, List<String>> zappedSelectors,
+    required Map<String, SiteBoost> boosts,
+    required List<UserscriptRule> userscripts,
+    bool youtubeAppMode = true,
+    bool youtubeBackgroundPlay = true,
+  }) {
+    return {
+      'adBlockEnabled': adBlockEnabled,
+      'cosmeticAdBlock': cosmeticAdBlock,
+      'allowlistedHosts': allowlistedHosts,
+      'customFilterRules': customFilterRules,
+      'forceDarkGlobal': forceDarkGlobal,
+      'forceDarkSites': forceDarkSites,
+      'zappedSelectors': zappedSelectors,
+      'boosts': boosts.map((k, v) => MapEntry(k, v.toJson())),
+      'userscripts': userscripts.map((u) => u.toJson()).toList(),
+      'youtubeAppMode': youtubeAppMode,
+      'youtubeBackgroundPlay': youtubeBackgroundPlay,
+    };
+  }
+
   Future<void> syncCoreExtensionConfig({
     required bool adBlockEnabled,
     required bool cosmeticAdBlock,
@@ -217,18 +292,31 @@ class GeckoBridge {
     bool youtubeAppMode = true,
     bool youtubeBackgroundPlay = true,
   }) async {
-    await _invoke('syncCoreExtensionConfig', {
-      'adBlockEnabled': adBlockEnabled,
-      'cosmeticAdBlock': cosmeticAdBlock,
-      'allowlistedHosts': allowlistedHosts,
-      'customFilterRules': customFilterRules,
-      'forceDarkGlobal': forceDarkGlobal,
-      'forceDarkSites': forceDarkSites,
-      'zappedSelectors': zappedSelectors,
-      'boosts': boosts.map((k, v) => MapEntry(k, v.toJson())),
-      'userscripts': userscripts.map((u) => u.toJson()).toList(),
-      'youtubeAppMode': youtubeAppMode,
-      'youtubeBackgroundPlay': youtubeBackgroundPlay,
+    await _invoke(
+      'syncCoreExtensionConfig',
+      buildCoreExtensionConfigPayload(
+        adBlockEnabled: adBlockEnabled,
+        cosmeticAdBlock: cosmeticAdBlock,
+        allowlistedHosts: allowlistedHosts,
+        customFilterRules: customFilterRules,
+        forceDarkGlobal: forceDarkGlobal,
+        forceDarkSites: forceDarkSites,
+        zappedSelectors: zappedSelectors,
+        boosts: boosts,
+        userscripts: userscripts,
+        youtubeAppMode: youtubeAppMode,
+        youtubeBackgroundPlay: youtubeBackgroundPlay,
+      ),
+    );
+  }
+
+  Future<void> updateCoreExtensionDelta(
+    String op,
+    Map<String, dynamic> data,
+  ) async {
+    await _invoke('updateCoreExtensionDelta', {
+      'op': op,
+      'data': data,
     });
   }
 

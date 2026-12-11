@@ -184,9 +184,12 @@ class AetherTheme {
         ),
       ),
       cardTheme: CardThemeData(
-        color: isDark
-            ? surface.withValues(alpha: oled ? 0.96 : 0.88)
-            : surface.withValues(alpha: 0.92),
+        color: Color.alphaBlend(
+          isDark
+              ? surface.withValues(alpha: oled ? 0.96 : 0.88)
+              : surface.withValues(alpha: 0.92),
+          bg,
+        ),
         elevation: 0,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(20),

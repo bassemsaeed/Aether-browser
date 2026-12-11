@@ -1,0 +1,22 @@
+/* Static user-origin cosmetic ad-blocking stylesheet (non-YouTube general selectors).
+ * Registered once via browser.contentScripts.register({ cssOrigin: 'user', runAt: 'document_start' })
+ * so Gecko compiles and shares one StyleSheet across all tabs with zero DOM mutation.
+ * YouTube-specific cosmetic rules live exclusively in youtube_enhance.js.
+ */
+ins.adsbygoogle,
+iframe[id^="google_ads_iframe"],
+div[id^="div-gpt-ad"],
+div[data-ad-unit],
+div[data-ad-slot],
+[data-testid="placementTracking"],
+.ad-banner,
+.ad-slot,
+.OUTBRAIN,
+#taboola-below-article-thumbnails,
+div[id^="taboola-"] {
+  display: none !important;
+  visibility: hidden !important;
+  height: 0 !important;
+  min-height: 0 !important;
+  pointer-events: none !important;
+}

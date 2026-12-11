@@ -13,8 +13,10 @@ import android.content.res.Configuration
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.util.Rational
+import androidx.lifecycle.Lifecycle
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.embedding.engine.renderer.FlutterUiDisplayListener
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 
@@ -27,6 +29,8 @@ class MainActivity : FlutterActivity() {
     }
 
     private var engineController: GeckoEngineController? = null
+    private var activeFlutterEngine: FlutterEngine? = null
+    private var flutterUiDisplayListener: FlutterUiDisplayListener? = null
     private var pipReceiverRegistered = false
     private var requestedNotifPermission = false
 
@@ -42,6 +46,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        activeFlutterEngine = flutterEngine
 
         val controller = GeckoEngineController(
             appContext = applicationContext,
@@ -61,8 +66,27 @@ class MainActivity : FlutterActivity() {
         )
         engineController = controller
 
-        extractViewIntentUrl(intent)?.let { url ->
-            controller.setInitialIntentUrl(url)
+        val initialUrl = extractViewIntentUrl(intent)
+        if (initialUrl != null) {
+            controller.setInitialIntentUrl(initialUrl)
+            // Deep-link launch: initialize and warm up GeckoRuntime immediately.
+            controller.eagerInitForDeepLink()
+        } else {
+            // Normal Start Page launch: defer GeckoRuntime creation + warmUp until after
+            // Flutter paints its first frame so TTID is never blocked on libxul.so/child forks.
+            val listener = object : FlutterUiDisplayListener {
+                override fun onFlutterUiDisplayed() {
+                    flutterEngine.renderer.removeIsDisplayingFlutterUiListener(this)
+                    if (flutterUiDisplayListener === this) {
+                        flutterUiDisplayListener = null
+                    }
+                    controller.schedulePostFirstFrameWarmUp()
+                }
+
+                override fun onFlutterUiNoLongerDisplayed() {}
+            }
+            flutterUiDisplayListener = listener
+            flutterEngine.renderer.addIsDisplayingFlutterUiListener(listener)
         }
 
         flutterEngine.platformViewsController.registry.registerViewFactory(
@@ -114,7 +138,43 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        engineController?.onActivityResumed(isInPictureInPictureMode)
+    }
+
+    override fun onPause() {
+        val ctrl = engineController
+        if (ctrl != null) {
+            if (isInPictureInPictureMode) {
+                ctrl.onActivityPausedInPip()
+            } else if (ctrl.shouldAutoEnterPip()) {
+                // Android 12+ auto-PiP (setAutoEnterEnabled) can skip onUserLeaveHint() and call
+                // onPause() moments before isInPictureInPictureMode flips true.
+                ctrl.prepareForPip()
+            }
+        }
+        super.onPause()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        engineController?.onActivityStopped(isInPictureInPictureMode)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        engineController?.onTrimMemory(level)
+    }
+
     override fun onDestroy() {
+        flutterUiDisplayListener?.let { listener ->
+            try {
+                activeFlutterEngine?.renderer?.removeIsDisplayingFlutterUiListener(listener)
+            } catch (_: Exception) {}
+            flutterUiDisplayListener = null
+        }
+        activeFlutterEngine = null
         if (pipReceiverRegistered) {
             try {
                 unregisterReceiver(pipReceiver)
@@ -124,13 +184,6 @@ class MainActivity : FlutterActivity() {
         engineController?.dispose()
         engineController = null
         super.onDestroy()
-    }
-
-    override fun onPause() {
-        super.onPause()
-        if (isInPictureInPictureMode) {
-            engineController?.keepGeckoAliveForPip()
-        }
     }
 
     override fun onUserLeaveHint() {
@@ -149,7 +202,8 @@ class MainActivity : FlutterActivity() {
         newConfig: Configuration
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        engineController?.onPipModeChanged(isInPictureInPictureMode)
+        val isStarted = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        engineController?.onPipModeChanged(isInPictureInPictureMode, isStarted)
         if (isInPictureInPictureMode) {
             updatePipParams()
         }
@@ -238,8 +292,13 @@ class MainActivity : FlutterActivity() {
         return try {
             engineController?.prepareForPip()
             val autoEnter = engineController?.shouldAutoEnterPip() == true
-            enterPictureInPictureMode(buildPipParams(autoEnter, width, height))
+            val entered = enterPictureInPictureMode(buildPipParams(autoEnter, width, height))
+            if (!entered) {
+                engineController?.cancelPrepareForPip()
+            }
+            entered
         } catch (_: Exception) {
+            engineController?.cancelPrepareForPip()
             false
         }
     }

@@ -12,7 +12,9 @@ import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 
 /**
  * Lightweight Android Foreground Service with native MediaSession token
@@ -24,6 +26,7 @@ class MediaPlaybackService : Service() {
     companion object {
         const val CHANNEL_ID = "aether_media_playback"
         const val NOTIFICATION_ID = 4102
+        private const val IDLE_STOP_DELAY_MS = 3L * 60L * 1000L
 
         const val ACTION_START_OR_UPDATE = "com.aether.aether_browser.MEDIA_UPDATE"
         const val ACTION_PLAY_PAUSE = "com.aether.aether_browser.MEDIA_PLAY_PAUSE"
@@ -72,6 +75,16 @@ class MediaPlaybackService : Service() {
     }
 
     private var mediaSession: MediaSession? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val idleStopRunnable = Runnable {
+        try {
+            controlCallback?.invoke("idleCleanup")
+            mediaSession?.isActive = false
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+        } catch (_: Exception) {}
+        stopSelf()
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -82,6 +95,7 @@ class MediaPlaybackService : Service() {
         mediaSession = MediaSession(this, "AetherMediaSession").apply {
             setCallback(object : MediaSession.Callback() {
                 override fun onPlay() {
+                    mainHandler.removeCallbacks(idleStopRunnable)
                     controlCallback?.invoke("play")
                 }
 
@@ -90,6 +104,7 @@ class MediaPlaybackService : Service() {
                 }
 
                 override fun onStop() {
+                    mainHandler.removeCallbacks(idleStopRunnable)
                     controlCallback?.invoke("stop")
                 }
 
@@ -107,6 +122,7 @@ class MediaPlaybackService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        mainHandler.removeCallbacks(idleStopRunnable)
         try {
             mediaSession?.isActive = false
             mediaSession?.release()
@@ -117,11 +133,16 @@ class MediaPlaybackService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_PLAY_PAUSE -> controlCallback?.invoke("togglePlayPause")
+            ACTION_PLAY_PAUSE -> {
+                mainHandler.removeCallbacks(idleStopRunnable)
+                controlCallback?.invoke("togglePlayPause")
+            }
             ACTION_SEEK_BACK -> controlCallback?.invoke("seekBack")
             ACTION_SEEK_FWD -> controlCallback?.invoke("seekForward")
             ACTION_STOP -> {
+                mainHandler.removeCallbacks(idleStopRunnable)
                 controlCallback?.invoke("stop")
+                mediaSession?.isActive = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -130,9 +151,11 @@ class MediaPlaybackService : Service() {
                 val title = intent.getStringExtra(EXTRA_TITLE) ?: "Aether Media"
                 val artist = intent.getStringExtra(EXTRA_ARTIST) ?: "Background playback"
                 val isPlaying = intent.getBooleanExtra(EXTRA_IS_PLAYING, true)
+                mediaSession?.isActive = true
                 updateSessionState(title, artist, isPlaying)
                 val notification = buildNotification(title, artist, isPlaying)
                 if (isPlaying) {
+                    mainHandler.removeCallbacks(idleStopRunnable)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         startForeground(
                             NOTIFICATION_ID,
@@ -146,6 +169,9 @@ class MediaPlaybackService : Service() {
                     stopForeground(STOP_FOREGROUND_DETACH)
                     val nm = getSystemService(NotificationManager::class.java)
                     nm.notify(NOTIFICATION_ID, notification)
+                    // Automatically wind down service & MediaSession if left paused for 3 minutes
+                    mainHandler.removeCallbacks(idleStopRunnable)
+                    mainHandler.postDelayed(idleStopRunnable, IDLE_STOP_DELAY_MS)
                 }
             }
         }

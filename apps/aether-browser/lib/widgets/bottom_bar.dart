@@ -1,13 +1,15 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
-import '../models/browser_models.dart';
 import '../state/browser_controller.dart';
 import 'glass_surface.dart';
 import 'site_favicon.dart';
 
 /// Refined Apple/Zen Frosted Glass floating bottom capsule bar.
-/// - Isolated progress sliver via ValueListenableBuilder (zero full-bar rebuilds).
-/// - Displays real website favicon, security lock, clean site host/title, and reload/stop.
+/// - Subscribes narrowly to `activeTabChromeNotifier`, `progressNotifier`,
+///   `blockedCountNotifier`, and `activeSpaceTabCountNotifier` (zero O(N log N)
+///   tab sorting and zero monolithic root `BrowserShell` rebuilds).
+/// - Wraps the 2 px `LinearProgressIndicator` in its own `RepaintBoundary` so
+///   page-load progress ticks never re-rasterize the `GlassSurface` shadow.
 /// - Automatically morphs into a smoked-glass YouTube Native Pro Bar ONLY on YouTube.
 class AetherBottomBar extends StatefulWidget {
   const AetherBottomBar({
@@ -39,109 +41,111 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.controller;
-    final tab = ctrl.activeTab;
-    final space = ctrl.activeSpace;
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
-    final spaceColor = Color(space.colorValue);
-    final tabCount = ctrl.activeSpaceTabs.length;
-    final shieldOn =
-        ctrl.settings.adBlockEnabled && !ctrl.isSiteAllowlisted(tab.url);
-    final isYtPro = tab.isYouTube && ctrl.settings.youtubeAppMode;
-
-    final glassBorder = isYtPro
-        ? const Color(0xFFFF453A).withValues(alpha: 0.55)
-        : space.isPrivate
-            ? spaceColor.withValues(alpha: 0.58)
-            : isDark
-                ? Colors.white.withValues(alpha: 0.18)
-                : const Color(0xFF0F172A).withValues(alpha: 0.14);
-
-    final glassTint = isYtPro
-        ? const Color(0xF2141117)
-        : null;
 
     return RepaintBoundary(
-      child: GestureDetector(
-        onPanStart: (_) {
-          _dragDx = 0;
-          _dragDy = 0;
-        },
-        onPanUpdate: (d) {
-          _dragDx += d.delta.dx;
-          _dragDy += d.delta.dy;
-        },
-        onPanEnd: (_) {
-          if (_dragDy < -28 && _dragDy.abs() > _dragDx.abs()) {
-            HapticFeedback.lightImpact();
-            widget.onOpenSidebar();
-            return;
-          }
-          if (_dragDx.abs() > 38 && _dragDx.abs() > _dragDy.abs()) {
-            HapticFeedback.selectionClick();
-            ctrl.switchAdjacentTab(_dragDx < 0 ? 1 : -1);
-          }
-        },
-        child: SafeArea(
-          top: false,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
-            child: GlassSurface(
-              height: 58,
-              borderRadius: BorderRadius.circular(29),
-              tintColor: glassTint,
-              borderColor: glassBorder,
-              child: Column(
-                children: [
-                  // Isolated 2px luminous progress sliver
-                  ValueListenableBuilder<int>(
-                    valueListenable: ctrl.progressNotifier,
-                    builder: (_, progress, _) {
-                      if (!tab.isLoading || progress >= 100 || progress <= 0) {
-                        return const SizedBox(height: 2);
-                      }
-                      return SizedBox(
-                        height: 2,
-                        child: LinearProgressIndicator(
-                          value: progress > 5 ? progress / 100.0 : null,
-                          backgroundColor: Colors.transparent,
-                          valueColor: AlwaysStoppedAnimation<Color>(
-                            isYtPro ? const Color(0xFFFF453A) : spaceColor,
-                          ),
+      child: ValueListenableBuilder<ActiveTabChromeState>(
+        valueListenable: ctrl.activeTabChromeNotifier,
+        builder: (context, chrome, _) {
+          final spaceColor = Color(chrome.spaceColorValue);
+          final shieldOn = chrome.adBlockEnabled && !chrome.isSiteAllowlisted;
+          final isYtPro = chrome.isYouTube && chrome.youtubeAppMode;
+
+          final glassBorder = isYtPro
+              ? const Color(0xFFFF453A).withValues(alpha: 0.55)
+              : chrome.spaceIsPrivate
+                  ? spaceColor.withValues(alpha: 0.58)
+                  : isDark
+                      ? Colors.white.withValues(alpha: 0.18)
+                      : const Color(0xFF0F172A).withValues(alpha: 0.14);
+
+          final glassTint = isYtPro ? const Color(0xF2141117) : null;
+
+          return GestureDetector(
+            onPanStart: (_) {
+              _dragDx = 0;
+              _dragDy = 0;
+            },
+            onPanUpdate: (d) {
+              _dragDx += d.delta.dx;
+              _dragDy += d.delta.dy;
+            },
+            onPanEnd: (_) {
+              if (_dragDy < -28 && _dragDy.abs() > _dragDx.abs()) {
+                HapticFeedback.lightImpact();
+                widget.onOpenSidebar();
+                return;
+              }
+              if (_dragDx.abs() > 38 && _dragDx.abs() > _dragDy.abs()) {
+                HapticFeedback.selectionClick();
+                ctrl.switchAdjacentTab(_dragDx < 0 ? 1 : -1);
+              }
+            },
+            child: SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+                child: GlassSurface(
+                  height: 58,
+                  borderRadius: BorderRadius.circular(29),
+                  tintColor: glassTint,
+                  borderColor: glassBorder,
+                  child: Column(
+                    children: [
+                      // Isolated 2px luminous progress sliver in its own RepaintBoundary
+                      RepaintBoundary(
+                        child: ValueListenableBuilder<int>(
+                          valueListenable: ctrl.progressNotifier,
+                          builder: (_, progress, _) {
+                            if (!chrome.isLoading ||
+                                progress >= 100 ||
+                                progress <= 0) {
+                              return const SizedBox(height: 2);
+                            }
+                            return SizedBox(
+                              height: 2,
+                              child: LinearProgressIndicator(
+                                value: progress > 5 ? progress / 100.0 : null,
+                                backgroundColor: Colors.transparent,
+                                valueColor: AlwaysStoppedAnimation<Color>(
+                                  isYtPro
+                                      ? const Color(0xFFFF453A)
+                                      : spaceColor,
+                                ),
+                              ),
+                            );
+                          },
                         ),
-                      );
-                    },
+                      ),
+                      Expanded(
+                        child: isYtPro
+                            ? _buildYouTubeProRow(ctrl, chrome)
+                            : _buildStandardGlassRow(
+                                ctrl,
+                                chrome,
+                                scheme,
+                                isDark,
+                                spaceColor,
+                                shieldOn,
+                              ),
+                      ),
+                    ],
                   ),
-                  Expanded(
-                    child: isYtPro
-                        ? _buildYouTubeProRow(context, ctrl, tab)
-                        : _buildStandardGlassRow(
-                            context,
-                            ctrl,
-                            tab,
-                            space,
-                            scheme,
-                            isDark,
-                            spaceColor,
-                            tabCount,
-                            shieldOn,
-                          ),
-                  ),
-                ],
+                ),
               ),
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
   }
 
   /// Smoked-Glass YouTube Native Pro Bar (shown ONLY on YouTube).
   Widget _buildYouTubeProRow(
-    BuildContext context,
     BrowserController ctrl,
-    BrowserTab tab,
+    ActiveTabChromeState chrome,
   ) {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -160,8 +164,8 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
             tooltip: 'Back',
             icon: Icons.arrow_back_ios_new_rounded,
             size: 16,
-            color: tab.canGoBack ? Colors.white : Colors.white24,
-            onTap: tab.canGoBack ? ctrl.goBack : null,
+            color: chrome.canGoBack ? Colors.white : Colors.white24,
+            onTap: chrome.canGoBack ? ctrl.goBack : null,
           ),
           const SizedBox(width: 4),
           // Luminous Floating PiP Popout Capsule
@@ -234,18 +238,18 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
                 padding: const EdgeInsets.symmetric(horizontal: 8),
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
-                  color: ctrl.youtubeSpeed != 1.0
+                  color: chrome.youtubeSpeed != 1.0
                       ? const Color(0xFFFF453A).withValues(alpha: 0.26)
                       : Colors.white.withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(14),
                   border: Border.all(
-                    color: ctrl.youtubeSpeed != 1.0
+                    color: chrome.youtubeSpeed != 1.0
                         ? const Color(0xFFFF5E57).withValues(alpha: 0.55)
                         : Colors.white.withValues(alpha: 0.16),
                   ),
                 ),
                 child: Text(
-                  _formatSpeed(ctrl.youtubeSpeed),
+                  _formatSpeed(chrome.youtubeSpeed),
                   style: const TextStyle(
                     fontSize: 11.5,
                     fontWeight: FontWeight.w800,
@@ -258,7 +262,8 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
           _GlassIconBtn(
             tooltip: 'Loop Video',
             icon: Icons.repeat_one_rounded,
-            color: ctrl.youtubeLoop ? const Color(0xFFFF5E57) : Colors.white70,
+            color:
+                chrome.youtubeLoop ? const Color(0xFFFF5E57) : Colors.white70,
             onTap: () {
               HapticFeedback.selectionClick();
               ctrl.toggleYoutubeLoop();
@@ -283,14 +288,11 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
 
   /// Refined Apple/Zen Frosted Glass Address & Navigation Capsule.
   Widget _buildStandardGlassRow(
-    BuildContext context,
     BrowserController ctrl,
-    BrowserTab tab,
-    BrowserSpace space,
+    ActiveTabChromeState chrome,
     ColorScheme scheme,
     bool isDark,
     Color spaceColor,
-    int tabCount,
     bool shieldOn,
   ) {
     final innerPillColor = isDark
@@ -300,9 +302,11 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
         ? Colors.white.withValues(alpha: 0.15)
         : const Color(0xFF0F172A).withValues(alpha: 0.11);
 
-    final showSubtitle = !tab.isHomePage &&
-        tab.displayTitle.isNotEmpty &&
-        tab.displayTitle.toLowerCase() != tab.displayHost.toLowerCase();
+    final displayTitle =
+        chrome.title.trim().isNotEmpty ? chrome.title.trim() : chrome.host;
+    final showSubtitle = !chrome.isHomePage &&
+        displayTitle.isNotEmpty &&
+        displayTitle.toLowerCase() != chrome.host.toLowerCase();
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -382,11 +386,11 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
                   ),
                   child: Row(
                     children: [
-                      if (!tab.isHomePage) ...[
+                      if (!chrome.isHomePage) ...[
                         SiteFavicon(
-                          url: tab.url,
-                          faviconUrl: tab.faviconUrl,
-                          fallbackText: tab.monogram,
+                          url: chrome.url,
+                          faviconUrl: chrome.faviconUrl,
+                          fallbackText: chrome.monogram,
                           accentColor: spaceColor,
                           size: 24,
                           borderRadius: 7,
@@ -410,9 +414,9 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
                         const SizedBox(width: 8),
                       ],
                       Expanded(
-                        child: tab.isHomePage
+                        child: chrome.isHomePage
                             ? Text(
-                                'Search ${ctrl.settings.activeSearchEngine.name} or /cmd',
+                                'Search ${chrome.searchEngineName} or /cmd',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
@@ -427,7 +431,7 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
                                 children: [
                                   Row(
                                     children: [
-                                      if (tab.isSecure)
+                                      if (chrome.isSecure)
                                         const Padding(
                                           padding: EdgeInsets.only(right: 4),
                                           child: Icon(
@@ -438,7 +442,7 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
                                         ),
                                       Expanded(
                                         child: Text(
-                                          tab.displayHost,
+                                          chrome.host,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
                                           style: TextStyle(
@@ -454,7 +458,7 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
                                   ),
                                   if (showSubtitle)
                                     Text(
-                                      tab.displayTitle,
+                                      displayTitle,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
@@ -467,9 +471,9 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
                                 ],
                               ),
                       ),
-                      if (!tab.isHomePage)
+                      if (!chrome.isHomePage)
                         Tooltip(
-                          message: tab.isLoading
+                          message: chrome.isLoading
                               ? 'Stop'
                               : 'Reload (hold for Empty Cache & Hard Reload)',
                           child: GestureDetector(
@@ -485,7 +489,7 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
                             child: Padding(
                               padding: const EdgeInsets.all(5),
                               child: Icon(
-                                tab.isLoading
+                                chrome.isLoading
                                     ? Icons.close_rounded
                                     : Icons.refresh_rounded,
                                 size: 17,
@@ -503,7 +507,7 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
 
           const SizedBox(width: 4),
 
-          // Sleek Squircle Tab Count Badge (tap: sidebar, long-press: new tab)
+          // Sleek Squircle Tab Count Badge (O(1) via activeSpaceTabCountNotifier)
           GestureDetector(
             onTap: () {
               HapticFeedback.selectionClick();
@@ -522,23 +526,28 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
                   height: 24,
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
-                    color: space.isPrivate
+                    color: chrome.spaceIsPrivate
                         ? spaceColor.withValues(alpha: 0.16)
                         : innerPillColor,
                     borderRadius: BorderRadius.circular(8),
                     border: Border.all(
-                      color: space.isPrivate
+                      color: chrome.spaceIsPrivate
                           ? spaceColor
                           : scheme.onSurface.withValues(alpha: 0.65),
                       width: 1.5,
                     ),
                   ),
-                  child: Text(
-                    tabCount > 99 ? '∞' : '$tabCount',
-                    style: TextStyle(
-                      fontSize: tabCount > 9 ? 10 : 11.5,
-                      fontWeight: FontWeight.w800,
-                      color: space.isPrivate ? spaceColor : scheme.onSurface,
+                  child: ValueListenableBuilder<int>(
+                    valueListenable: ctrl.activeSpaceTabCountNotifier,
+                    builder: (_, tabCount, _) => Text(
+                      tabCount > 99 ? '∞' : '$tabCount',
+                      style: TextStyle(
+                        fontSize: tabCount > 9 ? 10 : 11.5,
+                        fontWeight: FontWeight.w800,
+                        color: chrome.spaceIsPrivate
+                            ? spaceColor
+                            : scheme.onSurface,
+                      ),
                     ),
                   ),
                 ),

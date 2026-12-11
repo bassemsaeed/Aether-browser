@@ -25,158 +25,160 @@ class NewTabPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final space = controller.activeSpace;
-    final spaceColor = Color(space.colorValue);
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final brightness = theme.brightness;
-    final isDark = brightness == Brightness.dark;
-    final isOled = controller.settings.themeMode == 'oled';
-    final essentials = controller.essentialTabs;
-    final engine = controller.settings.activeSearchEngine;
-    final badgeAccent = isDark
-        ? spaceColor
-        : Color.lerp(spaceColor, const Color(0xFF101828), 0.26)!;
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        final space = controller.activeSpace;
+        final spaceColor = Color(space.colorValue);
+        final theme = Theme.of(context);
+        final scheme = theme.colorScheme;
+        final brightness = theme.brightness;
+        final isDark = brightness == Brightness.dark;
+        final isOled = controller.settings.themeMode == 'oled';
+        final essentials = controller.essentialTabs;
+        final dials = controller.speedDials;
+        final engine = controller.settings.activeSearchEngine;
+        final badgeAccent = isDark
+            ? spaceColor
+            : Color.lerp(spaceColor, const Color(0xFF101828), 0.26)!;
 
-    return Container(
-      decoration: BoxDecoration(
-        gradient: AetherTheme.workspaceGradient(
-          space,
-          brightness,
-          oled: isOled,
-        ),
-      ),
-      child: SafeArea(
-        bottom: false,
-        child: CustomScrollView(
-          physics: const BouncingScrollPhysics(),
-          slivers: [
-            SliverPadding(
-              padding: const EdgeInsets.fromLTRB(20, 18, 20, 16),
-              sliver: SliverToBoxAdapter(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // Calm Workspace Identity + Shield/RAM Pill (overflow-safe on 360px)
-                    Row(
+        return Container(
+          decoration: BoxDecoration(
+            gradient: AetherTheme.workspaceGradient(
+              space,
+              brightness,
+              oled: isOled,
+            ),
+          ),
+          child: SafeArea(
+            bottom: false,
+            child: CustomScrollView(
+              physics: const BouncingScrollPhysics(),
+              slivers: [
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(20, 18, 20, 16),
+                  sliver: SliverToBoxAdapter(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Flexible(
-                          child: GestureDetector(
-                            onTap: onOpenSidebar,
-                            child: GlassSurface(
-                              borderRadius: BorderRadius.circular(20),
-                              blurSigma: 12,
-                              elevationShadow: false,
-                              tintColor: spaceColor.withValues(
-                                alpha: isDark ? 0.16 : 0.12,
+                        // Calm Workspace Identity + Shield/RAM Pill (overflow-safe on 360px)
+                        Row(
+                          children: [
+                            Flexible(
+                              child: GestureDetector(
+                                onTap: onOpenSidebar,
+                                child: GlassSurface(
+                                  borderRadius: BorderRadius.circular(20),
+                                  elevationShadow: false,
+                                  tintColor: spaceColor.withValues(
+                                    alpha: isDark ? 0.16 : 0.12,
+                                  ),
+                                  borderColor:
+                                      spaceColor.withValues(alpha: 0.36),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 7,
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        AetherTheme.iconForSpace(space.iconKey),
+                                        size: 15,
+                                        color: badgeAccent,
+                                      ),
+                                      const SizedBox(width: 7),
+                                      Flexible(
+                                        child: Text(
+                                          space.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w700,
+                                            color: badgeAccent,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
                               ),
-                              borderColor: spaceColor.withValues(alpha: 0.36),
+                            ),
+                            const SizedBox(width: 8),
+                            GlassSurface(
+                              borderRadius: BorderRadius.circular(20),
+                              elevationShadow: false,
                               padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 7,
+                                horizontal: 10,
+                                vertical: 6,
                               ),
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  Icon(
-                                    AetherTheme.iconForSpace(space.iconKey),
-                                    size: 15,
-                                    color: badgeAccent,
+                                  const Icon(
+                                    Icons.shield_rounded,
+                                    size: 13.5,
+                                    color: Color(0xFF10B981),
                                   ),
-                                  const SizedBox(width: 7),
-                                  Flexible(
-                                    child: Text(
-                                      space.name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 13,
-                                        fontWeight: FontWeight.w700,
-                                        color: badgeAccent,
-                                      ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    '${controller.totalTrackersBlocked}',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: scheme.onSurface,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Icon(
+                                    Icons.memory_rounded,
+                                    size: 13.5,
+                                    color: scheme.onSurfaceVariant,
+                                  ),
+                                  const SizedBox(width: 3),
+                                  Text(
+                                    '${controller.warmTabCount}W',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: scheme.onSurfaceVariant,
                                     ),
                                   ),
                                 ],
                               ),
                             ),
+                          ],
+                        ),
+
+                        const SizedBox(height: 28),
+                        Text(
+                          space.isPrivate ? 'Private Space' : 'Aether',
+                          style: TextStyle(
+                            fontSize: 32,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: -1.1,
+                            color: scheme.onSurface,
                           ),
                         ),
-                        const SizedBox(width: 8),
+                        const SizedBox(height: 4),
+                        Text(
+                          space.isPrivate
+                              ? 'Ephemeral session · zero trace saved'
+                              : 'Calm browsing · uBlock Shield & YouTube Pro active',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(height: 20),
+
+                        // Frosted Glass Hero Search Capsule + 1-Tap Search Engine Switcher
                         GlassSurface(
-                          borderRadius: BorderRadius.circular(20),
-                          blurSigma: 12,
-                          elevationShadow: false,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 6,
-                          ),
+                          borderRadius: BorderRadius.circular(24),
+                          borderColor: spaceColor.withValues(alpha: 0.34),
                           child: Row(
-                            mainAxisSize: MainAxisSize.min,
                             children: [
-                              const Icon(
-                                Icons.shield_rounded,
-                                size: 13.5,
-                                color: Color(0xFF10B981),
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                '${controller.totalTrackersBlocked}',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: scheme.onSurface,
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Icon(
-                                Icons.memory_rounded,
-                                size: 13.5,
-                                color: scheme.onSurfaceVariant,
-                              ),
-                              const SizedBox(width: 3),
-                              Text(
-                                '${controller.warmTabCount}W',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-
-                    const SizedBox(height: 28),
-                    Text(
-                      space.isPrivate ? 'Private Space' : 'Aether',
-                      style: TextStyle(
-                        fontSize: 32,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: -1.1,
-                        color: scheme.onSurface,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      space.isPrivate
-                          ? 'Ephemeral session · zero trace saved'
-                          : 'Calm browsing · uBlock Shield & YouTube Pro active',
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(height: 20),
-
-                    // Frosted Glass Hero Search Capsule + 1-Tap Search Engine Switcher
-                    GlassSurface(
-                      borderRadius: BorderRadius.circular(24),
-                      blurSigma: 20,
-                      borderColor: spaceColor.withValues(alpha: 0.34),
-                      child: Row(
-                        children: [
                           Material(
                             color: Colors.transparent,
                             child: InkWell(
@@ -340,14 +342,13 @@ class NewTabPage extends StatelessWidget {
                 ),
                 delegate: SliverChildBuilderDelegate(
                   (context, index) {
-                    final item = controller.speedDials[index];
+                    final item = dials[index];
                     final c = Color(item.colorValue);
                     return GestureDetector(
                       onTap: () => controller.navigateCurrentTab(item.url),
                       onLongPress: () => _confirmDeleteSpeedDial(context, item),
                       child: GlassSurface(
                         borderRadius: BorderRadius.circular(20),
-                        enableBlur: false,
                         elevationShadow: false,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 8,
@@ -379,13 +380,15 @@ class NewTabPage extends StatelessWidget {
                       ),
                     );
                   },
-                  childCount: controller.speedDials.length,
+                  childCount: dials.length,
                 ),
               ),
             ),
           ],
         ),
       ),
+    );
+      },
     );
   }
 
