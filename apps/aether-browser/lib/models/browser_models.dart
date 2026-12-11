@@ -1,0 +1,970 @@
+import 'dart:convert';
+
+const String kHomeUrl = 'aether://home';
+
+class SearchEngine {
+  const SearchEngine({
+    required this.id,
+    required this.name,
+    required this.queryTemplate,
+    required this.homeUrl,
+    required this.badge,
+  });
+
+  final String id;
+  final String name;
+  final String queryTemplate;
+  final String homeUrl;
+  final String badge;
+
+  String buildSearchUrl(String query) {
+    return queryTemplate.replaceAll('{query}', Uri.encodeQueryComponent(query));
+  }
+
+  static const List<SearchEngine> builtIn = [
+    SearchEngine(
+      id: 'ddg',
+      name: 'DuckDuckGo',
+      queryTemplate: 'https://duckduckgo.com/?q={query}',
+      homeUrl: 'https://duckduckgo.com',
+      badge: 'DDG',
+    ),
+    SearchEngine(
+      id: 'google',
+      name: 'Google',
+      queryTemplate: 'https://www.google.com/search?q={query}',
+      homeUrl: 'https://www.google.com',
+      badge: 'G',
+    ),
+    SearchEngine(
+      id: 'brave',
+      name: 'Brave Search',
+      queryTemplate: 'https://search.brave.com/search?q={query}',
+      homeUrl: 'https://search.brave.com',
+      badge: 'BRV',
+    ),
+    SearchEngine(
+      id: 'startpage',
+      name: 'Startpage',
+      queryTemplate: 'https://www.startpage.com/do/search?q={query}',
+      homeUrl: 'https://www.startpage.com',
+      badge: 'SP',
+    ),
+    SearchEngine(
+      id: 'kagi',
+      name: 'Kagi',
+      queryTemplate: 'https://kagi.com/search?q={query}',
+      homeUrl: 'https://kagi.com',
+      badge: 'KG',
+    ),
+  ];
+}
+
+class BrowserSpace {
+  const BrowserSpace({
+    required this.id,
+    required this.name,
+    required this.iconKey,
+    required this.colorValue,
+    this.secondaryColorValue = 0xFF1F2436,
+    this.isPrivate = false,
+    this.useContainerIsolation = true,
+    this.isLocked = false,
+    this.routingPattern = '',
+    this.sortOrder = 0,
+  });
+
+  final String id;
+  final String name;
+  final String iconKey;
+  final int colorValue;
+  final int secondaryColorValue;
+  final bool isPrivate;
+  final bool useContainerIsolation;
+  final bool isLocked;
+  final String routingPattern;
+  final int sortOrder;
+
+  String? get containerContextId =>
+      (!isPrivate && useContainerIsolation) ? 'aether_space_$id' : null;
+
+  BrowserSpace copyWith({
+    String? name,
+    String? iconKey,
+    int? colorValue,
+    int? secondaryColorValue,
+    bool? isPrivate,
+    bool? useContainerIsolation,
+    bool? isLocked,
+    String? routingPattern,
+    int? sortOrder,
+  }) {
+    return BrowserSpace(
+      id: id,
+      name: name ?? this.name,
+      iconKey: iconKey ?? this.iconKey,
+      colorValue: colorValue ?? this.colorValue,
+      secondaryColorValue: secondaryColorValue ?? this.secondaryColorValue,
+      isPrivate: isPrivate ?? this.isPrivate,
+      useContainerIsolation:
+          useContainerIsolation ?? this.useContainerIsolation,
+      isLocked: isLocked ?? this.isLocked,
+      routingPattern: routingPattern ?? this.routingPattern,
+      sortOrder: sortOrder ?? this.sortOrder,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'iconKey': iconKey,
+        'colorValue': colorValue,
+        'secondaryColorValue': secondaryColorValue,
+        'isPrivate': isPrivate,
+        'useContainerIsolation': useContainerIsolation,
+        'isLocked': isLocked,
+        'routingPattern': routingPattern,
+        'sortOrder': sortOrder,
+      };
+
+  factory BrowserSpace.fromJson(Map<String, dynamic> json) => BrowserSpace(
+        id: json['id'] as String,
+        name: json['name'] as String,
+        iconKey: (json['iconKey'] as String?) ?? 'compass',
+        colorValue: (json['colorValue'] as int?) ?? 0xFF7B93FF,
+        secondaryColorValue:
+            (json['secondaryColorValue'] as int?) ?? 0xFF1F2436,
+        isPrivate: (json['isPrivate'] as bool?) ?? false,
+        useContainerIsolation:
+            (json['useContainerIsolation'] as bool?) ?? true,
+        isLocked: (json['isLocked'] as bool?) ?? false,
+        routingPattern: (json['routingPattern'] as String?) ?? '',
+        sortOrder: (json['sortOrder'] as int?) ?? 0,
+      );
+}
+
+class TabFolder {
+  const TabFolder({
+    required this.id,
+    required this.spaceId,
+    required this.name,
+    required this.colorValue,
+    this.parentFolderId,
+    this.isCollapsed = false,
+    this.sortOrder = 0,
+  });
+
+  final String id;
+  final String spaceId;
+  final String? parentFolderId;
+  final String name;
+  final int colorValue;
+  final bool isCollapsed;
+  final int sortOrder;
+
+  TabFolder copyWith({
+    String? spaceId,
+    String? parentFolderId,
+    bool clearParentFolder = false,
+    String? name,
+    int? colorValue,
+    bool? isCollapsed,
+    int? sortOrder,
+  }) {
+    return TabFolder(
+      id: id,
+      spaceId: spaceId ?? this.spaceId,
+      parentFolderId:
+          clearParentFolder ? null : (parentFolderId ?? this.parentFolderId),
+      name: name ?? this.name,
+      colorValue: colorValue ?? this.colorValue,
+      isCollapsed: isCollapsed ?? this.isCollapsed,
+      sortOrder: sortOrder ?? this.sortOrder,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'spaceId': spaceId,
+        'parentFolderId': parentFolderId,
+        'name': name,
+        'colorValue': colorValue,
+        'isCollapsed': isCollapsed,
+        'sortOrder': sortOrder,
+      };
+
+  factory TabFolder.fromJson(Map<String, dynamic> json) => TabFolder(
+        id: json['id'] as String,
+        spaceId: json['spaceId'] as String,
+        parentFolderId: json['parentFolderId'] as String?,
+        name: json['name'] as String,
+        colorValue: (json['colorValue'] as int?) ?? 0xFF7B93FF,
+        isCollapsed: (json['isCollapsed'] as bool?) ?? false,
+        sortOrder: (json['sortOrder'] as int?) ?? 0,
+      );
+}
+
+class BrowserTab {
+  const BrowserTab({
+    required this.id,
+    required this.spaceId,
+    this.folderId,
+    this.parentTabId,
+    this.url = kHomeUrl,
+    this.pinnedUrl,
+    this.title = 'New Tab',
+    this.customTitle = '',
+    this.faviconUrl = '',
+    this.themeColorHex = '',
+    this.isEssential = false,
+    this.isPinned = false,
+    this.isPrivate = false,
+    this.isSleeping = false,
+    this.isDesktopMode = false,
+    this.isReaderMode = false,
+    this.canGoBack = false,
+    this.canGoForward = false,
+    this.isLoading = false,
+    this.progress = 0,
+    this.isSecure = false,
+    this.trackersBlocked = 0,
+    this.blockedDomains = const [],
+    required this.lastActiveAt,
+    this.sortOrder = 0,
+  });
+
+  final String id;
+  final String spaceId;
+  final String? folderId;
+  final String? parentTabId;
+  final String url;
+  final String? pinnedUrl;
+  final String title;
+  final String customTitle;
+  final String faviconUrl;
+  final String themeColorHex;
+  final bool isEssential;
+  final bool isPinned;
+  final bool isPrivate;
+  final bool isSleeping;
+  final bool isDesktopMode;
+  final bool isReaderMode;
+  final bool canGoBack;
+  final bool canGoForward;
+  final bool isLoading;
+  final int progress;
+  final bool isSecure;
+  final int trackersBlocked;
+  final List<String> blockedDomains;
+  final int lastActiveAt;
+  final int sortOrder;
+
+  bool get isHomePage => url.isEmpty || url == kHomeUrl || url == 'about:blank';
+
+  String get displayTitle => customTitle.isNotEmpty ? customTitle : title;
+
+  bool get hasDriftedFromPinned =>
+      (isPinned || isEssential) &&
+      pinnedUrl != null &&
+      pinnedUrl!.isNotEmpty &&
+      pinnedUrl != url;
+
+  String get displayHost {
+    if (isHomePage) return 'Start Page';
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.host.isEmpty) return url;
+    return uri.host.startsWith('www.') ? uri.host.substring(4) : uri.host;
+  }
+
+  String get monogram {
+    final src = isHomePage ? 'A' : displayTitle.trim();
+    if (src.isEmpty) return 'W';
+    return src.characters.first.toUpperCase();
+  }
+
+  BrowserTab copyWith({
+    String? spaceId,
+    String? folderId,
+    bool clearFolder = false,
+    String? parentTabId,
+    bool clearParentTab = false,
+    String? url,
+    String? pinnedUrl,
+    bool clearPinnedUrl = false,
+    String? title,
+    String? customTitle,
+    String? faviconUrl,
+    String? themeColorHex,
+    bool? isEssential,
+    bool? isPinned,
+    bool? isPrivate,
+    bool? isSleeping,
+    bool? isDesktopMode,
+    bool? isReaderMode,
+    bool? canGoBack,
+    bool? canGoForward,
+    bool? isLoading,
+    int? progress,
+    bool? isSecure,
+    int? trackersBlocked,
+    List<String>? blockedDomains,
+    int? lastActiveAt,
+    int? sortOrder,
+  }) {
+    return BrowserTab(
+      id: id,
+      spaceId: spaceId ?? this.spaceId,
+      folderId: clearFolder ? null : (folderId ?? this.folderId),
+      parentTabId: clearParentTab ? null : (parentTabId ?? this.parentTabId),
+      url: url ?? this.url,
+      pinnedUrl: clearPinnedUrl ? null : (pinnedUrl ?? this.pinnedUrl),
+      title: title ?? this.title,
+      customTitle: customTitle ?? this.customTitle,
+      faviconUrl: faviconUrl ?? this.faviconUrl,
+      themeColorHex: themeColorHex ?? this.themeColorHex,
+      isEssential: isEssential ?? this.isEssential,
+      isPinned: isPinned ?? this.isPinned,
+      isPrivate: isPrivate ?? this.isPrivate,
+      isSleeping: isSleeping ?? this.isSleeping,
+      isDesktopMode: isDesktopMode ?? this.isDesktopMode,
+      isReaderMode: isReaderMode ?? this.isReaderMode,
+      canGoBack: canGoBack ?? this.canGoBack,
+      canGoForward: canGoForward ?? this.canGoForward,
+      isLoading: isLoading ?? this.isLoading,
+      progress: progress ?? this.progress,
+      isSecure: isSecure ?? this.isSecure,
+      trackersBlocked: trackersBlocked ?? this.trackersBlocked,
+      blockedDomains: blockedDomains ?? this.blockedDomains,
+      lastActiveAt: lastActiveAt ?? this.lastActiveAt,
+      sortOrder: sortOrder ?? this.sortOrder,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'spaceId': spaceId,
+        'folderId': folderId,
+        'parentTabId': parentTabId,
+        'url': url,
+        'pinnedUrl': pinnedUrl,
+        'title': title,
+        'customTitle': customTitle,
+        'faviconUrl': faviconUrl,
+        'themeColorHex': themeColorHex,
+        'isEssential': isEssential,
+        'isPinned': isPinned,
+        'isPrivate': isPrivate,
+        'isDesktopMode': isDesktopMode,
+        'lastActiveAt': lastActiveAt,
+        'sortOrder': sortOrder,
+      };
+
+  factory BrowserTab.fromJson(Map<String, dynamic> json) => BrowserTab(
+        id: json['id'] as String,
+        spaceId: json['spaceId'] as String,
+        folderId: json['folderId'] as String?,
+        parentTabId: json['parentTabId'] as String?,
+        url: (json['url'] as String?) ?? kHomeUrl,
+        pinnedUrl: json['pinnedUrl'] as String?,
+        title: (json['title'] as String?) ?? 'New Tab',
+        customTitle: (json['customTitle'] as String?) ?? '',
+        faviconUrl: (json['faviconUrl'] as String?) ?? '',
+        themeColorHex: (json['themeColorHex'] as String?) ?? '',
+        isEssential: (json['isEssential'] as bool?) ?? false,
+        isPinned: (json['isPinned'] as bool?) ?? false,
+        isPrivate: (json['isPrivate'] as bool?) ?? false,
+        isSleeping: (json['url'] as String? ?? kHomeUrl) != kHomeUrl,
+        isDesktopMode: (json['isDesktopMode'] as bool?) ?? false,
+        lastActiveAt: (json['lastActiveAt'] as int?) ??
+            DateTime.now().millisecondsSinceEpoch,
+        sortOrder: (json['sortOrder'] as int?) ?? 0,
+      );
+}
+
+extension _StringCharExt on String {
+  Iterable<String> get characters sync* {
+    for (final r in runes) {
+      yield String.fromCharCode(r);
+    }
+  }
+}
+
+class SiteBoost {
+  const SiteBoost({
+    this.enabled = true,
+    this.fontFamily = 'default',
+    this.fontScale = 100,
+    this.brightness = 100,
+    this.contrast = 100,
+    this.customCss = '',
+  });
+
+  final bool enabled;
+  final String fontFamily;
+  final int fontScale;
+  final int brightness;
+  final int contrast;
+  final String customCss;
+
+  SiteBoost copyWith({
+    bool? enabled,
+    String? fontFamily,
+    int? fontScale,
+    int? brightness,
+    int? contrast,
+    String? customCss,
+  }) =>
+      SiteBoost(
+        enabled: enabled ?? this.enabled,
+        fontFamily: fontFamily ?? this.fontFamily,
+        fontScale: fontScale ?? this.fontScale,
+        brightness: brightness ?? this.brightness,
+        contrast: contrast ?? this.contrast,
+        customCss: customCss ?? this.customCss,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'enabled': enabled,
+        'fontFamily': fontFamily,
+        'fontScale': fontScale,
+        'brightness': brightness,
+        'contrast': contrast,
+        'customCss': customCss,
+      };
+
+  factory SiteBoost.fromJson(Map<String, dynamic> json) => SiteBoost(
+        enabled: (json['enabled'] as bool?) ?? true,
+        fontFamily: (json['fontFamily'] as String?) ?? 'default',
+        fontScale: (json['fontScale'] as int?) ?? 100,
+        brightness: (json['brightness'] as int?) ?? 100,
+        contrast: (json['contrast'] as int?) ?? 100,
+        customCss: (json['customCss'] as String?) ?? '',
+      );
+}
+
+class SpeedDialItem {
+  const SpeedDialItem({
+    required this.id,
+    required this.title,
+    required this.url,
+    required this.colorValue,
+    required this.iconText,
+  });
+
+  final String id;
+  final String title;
+  final String url;
+  final int colorValue;
+  final String iconText;
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'url': url,
+        'colorValue': colorValue,
+        'iconText': iconText,
+      };
+
+  factory SpeedDialItem.fromJson(Map<String, dynamic> json) => SpeedDialItem(
+        id: json['id'] as String,
+        title: json['title'] as String,
+        url: json['url'] as String,
+        colorValue: (json['colorValue'] as int?) ?? 0xFF7B93FF,
+        iconText: (json['iconText'] as String?) ?? 'W',
+      );
+}
+
+class BookmarkItem {
+  const BookmarkItem({
+    required this.id,
+    required this.title,
+    required this.url,
+    this.folderName = 'General',
+    required this.createdAt,
+  });
+
+  final String id;
+  final String title;
+  final String url;
+  final String folderName;
+  final int createdAt;
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'url': url,
+        'folderName': folderName,
+        'createdAt': createdAt,
+      };
+
+  factory BookmarkItem.fromJson(Map<String, dynamic> json) => BookmarkItem(
+        id: json['id'] as String,
+        title: json['title'] as String,
+        url: json['url'] as String,
+        folderName: (json['folderName'] as String?) ?? 'General',
+        createdAt: (json['createdAt'] as int?) ?? 0,
+      );
+}
+
+class HistoryEntry {
+  const HistoryEntry({
+    required this.id,
+    required this.title,
+    required this.url,
+    required this.visitedAt,
+    this.visitCount = 1,
+  });
+
+  final String id;
+  final String title;
+  final String url;
+  final int visitedAt;
+  final int visitCount;
+
+  HistoryEntry copyWith({String? title, int? visitedAt, int? visitCount}) =>
+      HistoryEntry(
+        id: id,
+        title: title ?? this.title,
+        url: url,
+        visitedAt: visitedAt ?? this.visitedAt,
+        visitCount: visitCount ?? this.visitCount,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'url': url,
+        'visitedAt': visitedAt,
+        'visitCount': visitCount,
+      };
+
+  factory HistoryEntry.fromJson(Map<String, dynamic> json) => HistoryEntry(
+        id: json['id'] as String,
+        title: json['title'] as String,
+        url: json['url'] as String,
+        visitedAt: (json['visitedAt'] as int?) ?? 0,
+        visitCount: (json['visitCount'] as int?) ?? 1,
+      );
+}
+
+class DownloadItem {
+  const DownloadItem({
+    required this.id,
+    required this.filename,
+    required this.url,
+    this.mimeType = 'application/octet-stream',
+    this.status = 'downloading',
+    this.progress = 0,
+    this.totalBytes = -1,
+    this.downloadedBytes = 0,
+    this.filePath = '',
+    required this.startedAt,
+  });
+
+  final String id;
+  final String filename;
+  final String url;
+  final String mimeType;
+  final String status;
+  final int progress;
+  final int totalBytes;
+  final int downloadedBytes;
+  final String filePath;
+  final int startedAt;
+
+  DownloadItem copyWith({
+    String? status,
+    int? progress,
+    int? totalBytes,
+    int? downloadedBytes,
+    String? filePath,
+  }) =>
+      DownloadItem(
+        id: id,
+        filename: filename,
+        url: url,
+        mimeType: mimeType,
+        status: status ?? this.status,
+        progress: progress ?? this.progress,
+        totalBytes: totalBytes ?? this.totalBytes,
+        downloadedBytes: downloadedBytes ?? this.downloadedBytes,
+        filePath: filePath ?? this.filePath,
+        startedAt: startedAt,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'filename': filename,
+        'url': url,
+        'mimeType': mimeType,
+        'status': status,
+        'progress': progress,
+        'totalBytes': totalBytes,
+        'downloadedBytes': downloadedBytes,
+        'filePath': filePath,
+        'startedAt': startedAt,
+      };
+
+  factory DownloadItem.fromJson(Map<String, dynamic> json) => DownloadItem(
+        id: json['id'] as String,
+        filename: (json['filename'] as String?) ?? 'download',
+        url: (json['url'] as String?) ?? '',
+        mimeType:
+            (json['mimeType'] as String?) ?? 'application/octet-stream',
+        status: (json['status'] as String?) ?? 'completed',
+        progress: (json['progress'] as int?) ?? 100,
+        totalBytes: (json['totalBytes'] as int?) ?? -1,
+        downloadedBytes: (json['downloadedBytes'] as int?) ?? 0,
+        filePath: (json['filePath'] as String?) ?? '',
+        startedAt: (json['startedAt'] as int?) ?? 0,
+      );
+}
+
+class UserscriptRule {
+  const UserscriptRule({
+    required this.id,
+    required this.name,
+    this.description = '',
+    required this.matchPattern,
+    this.css = '',
+    this.js = '',
+    this.runAt = 'document_end',
+    this.enabled = true,
+  });
+
+  final String id;
+  final String name;
+  final String description;
+  final String matchPattern;
+  final String css;
+  final String js;
+  final String runAt;
+  final bool enabled;
+
+  UserscriptRule copyWith({
+    String? name,
+    String? description,
+    String? matchPattern,
+    String? css,
+    String? js,
+    String? runAt,
+    bool? enabled,
+  }) =>
+      UserscriptRule(
+        id: id,
+        name: name ?? this.name,
+        description: description ?? this.description,
+        matchPattern: matchPattern ?? this.matchPattern,
+        css: css ?? this.css,
+        js: js ?? this.js,
+        runAt: runAt ?? this.runAt,
+        enabled: enabled ?? this.enabled,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'description': description,
+        'matchPattern': matchPattern,
+        'css': css,
+        'js': js,
+        'runAt': runAt,
+        'enabled': enabled,
+      };
+
+  factory UserscriptRule.fromJson(Map<String, dynamic> json) => UserscriptRule(
+        id: json['id'] as String,
+        name: json['name'] as String,
+        description: (json['description'] as String?) ?? '',
+        matchPattern: (json['matchPattern'] as String?) ?? '*://*/*',
+        css: (json['css'] as String?) ?? '',
+        js: (json['js'] as String?) ?? '',
+        runAt: (json['runAt'] as String?) ?? 'document_end',
+        enabled: (json['enabled'] as bool?) ?? true,
+      );
+}
+
+class InstalledExtension {
+  const InstalledExtension({
+    required this.id,
+    required this.name,
+    required this.version,
+    this.description = '',
+    this.enabled = true,
+    this.allowedInPrivate = false,
+    this.isBuiltIn = false,
+    this.optionsPageUrl = '',
+    this.hasAction = false,
+  });
+
+  final String id;
+  final String name;
+  final String version;
+  final String description;
+  final bool enabled;
+  final bool allowedInPrivate;
+  final bool isBuiltIn;
+  final String optionsPageUrl;
+  final bool hasAction;
+
+  factory InstalledExtension.fromMap(Map<dynamic, dynamic> map) =>
+      InstalledExtension(
+        id: (map['id'] as String?) ?? '',
+        name: (map['name'] as String?) ?? 'Extension',
+        version: (map['version'] as String?) ?? '1.0',
+        description: (map['description'] as String?) ?? '',
+        enabled: (map['enabled'] as bool?) ?? true,
+        allowedInPrivate: (map['allowedInPrivate'] as bool?) ?? false,
+        isBuiltIn: (map['isBuiltIn'] as bool?) ?? false,
+        optionsPageUrl: (map['optionsPageUrl'] as String?) ?? '',
+        hasAction: (map['hasAction'] as bool?) ?? false,
+      );
+}
+
+class RecommendedExtension {
+  const RecommendedExtension({
+    required this.id,
+    required this.name,
+    required this.author,
+    required this.description,
+    required this.category,
+    required this.xpiUrl,
+    required this.badge,
+    required this.colorValue,
+  });
+
+  final String id;
+  final String name;
+  final String author;
+  final String description;
+  final String category;
+  final String xpiUrl;
+  final String badge;
+  final int colorValue;
+
+  static const List<RecommendedExtension> curated = [
+    RecommendedExtension(
+      id: 'uBlock0@raymondhill.net',
+      name: 'uBlock Origin',
+      author: 'Raymond Hill',
+      description:
+          'Full upstream uBlock Origin add-on with full community EasyList & regional filter subscriptions.',
+      category: 'Privacy & Blocking',
+      xpiUrl:
+          'https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi',
+      badge: 'uBO',
+      colorValue: 0xFF9E1F24,
+    ),
+    RecommendedExtension(
+      id: 'addon@darkreader.org',
+      name: 'Dark Reader',
+      author: 'Dark Reader Ltd',
+      description:
+          'Dynamic dark mode for every website with brightness, contrast, sepia, and per-site rules.',
+      category: 'Appearance',
+      xpiUrl:
+          'https://addons.mozilla.org/firefox/downloads/latest/darkreader/latest.xpi',
+      badge: 'DR',
+      colorValue: 0xFF2E3B59,
+    ),
+    RecommendedExtension(
+      id: 'sponsorBlocker@ajay.app',
+      name: 'SponsorBlock',
+      author: 'Ajay Ramachandran',
+      description:
+          'Automatically skip sponsor segments, intros, outros, and reminders on YouTube.',
+      category: 'Media',
+      xpiUrl:
+          'https://addons.mozilla.org/firefox/downloads/latest/sponsorblock/latest.xpi',
+      badge: 'SB',
+      colorValue: 0xFFD63031,
+    ),
+    RecommendedExtension(
+      id: 'gdpr@cavi.au.dk',
+      name: 'Consent-O-Matic',
+      author: 'CAVI Aarhus University',
+      description:
+          'Automatically declines annoying cookie consent popups based on your privacy preferences.',
+      category: 'Privacy & Blocking',
+      xpiUrl:
+          'https://addons.mozilla.org/firefox/downloads/latest/consent-o-matic/latest.xpi',
+      badge: 'CM',
+      colorValue: 0xFF00B894,
+    ),
+    RecommendedExtension(
+      id: '{aecec67f-0d10-4fa7-b7c7-609a2db280cf}',
+      name: 'Violentmonkey',
+      author: 'Gerald',
+      description:
+          'Full open-source userscript manager compatible with Greasy Fork and OpenUserJS scripts.',
+      category: 'Power Tools',
+      xpiUrl:
+          'https://addons.mozilla.org/firefox/downloads/latest/violentmonkey/latest.xpi',
+      badge: 'VM',
+      colorValue: 0xFF6C5CE7,
+    ),
+    RecommendedExtension(
+      id: 'jid1-MnnxcxisBPnSXQ@jetpack',
+      name: 'Privacy Badger',
+      author: 'EFF Technologists',
+      description:
+          'Automatically learns to block invisible third-party trackers as you browse.',
+      category: 'Privacy & Blocking',
+      xpiUrl:
+          'https://addons.mozilla.org/firefox/downloads/latest/privacy-badger17/latest.xpi',
+      badge: 'PB',
+      colorValue: 0xFFE67E22,
+    ),
+  ];
+}
+
+class BrowserSettings {
+  const BrowserSettings({
+    this.searchEngineId = 'ddg',
+    this.customSearchTemplate = '',
+    this.etpLevel = 'strict',
+    this.httpsOnly = true,
+    this.adBlockEnabled = true,
+    this.cosmeticAdBlock = true,
+    this.stripTrackingParams = true,
+    this.forceDarkGlobal = false,
+    this.autoSleepMinutes = 10,
+    this.maxWarmTabs = 5,
+    this.themeMode = 'dark',
+    this.accentColorValue = 0xFF8C9EFF,
+    this.compactMode = false,
+    this.sidebarOnRight = false,
+    this.autoHideBottomBar = true,
+    this.tabViewMode = 'sidebar', // sidebar | grid | list
+    this.readerTheme = 'dark',
+    this.readerFontSize = 18,
+    this.spaceLockPin = '1234',
+  });
+
+  final String searchEngineId;
+  final String customSearchTemplate;
+  final String etpLevel;
+  final bool httpsOnly;
+  final bool adBlockEnabled;
+  final bool cosmeticAdBlock;
+  final bool stripTrackingParams;
+  final bool forceDarkGlobal;
+  final int autoSleepMinutes;
+  final int maxWarmTabs;
+  final String themeMode;
+  final int accentColorValue;
+  final bool compactMode;
+  final bool sidebarOnRight;
+  final bool autoHideBottomBar;
+  final String tabViewMode;
+  final String readerTheme;
+  final int readerFontSize;
+  final String spaceLockPin;
+
+  SearchEngine get activeSearchEngine {
+    if (searchEngineId == 'custom' &&
+        customSearchTemplate.contains('{query}')) {
+      return SearchEngine(
+        id: 'custom',
+        name: 'Custom',
+        queryTemplate: customSearchTemplate,
+        homeUrl: customSearchTemplate.replaceAll('{query}', ''),
+        badge: 'USR',
+      );
+    }
+    return SearchEngine.builtIn.firstWhere(
+      (e) => e.id == searchEngineId,
+      orElse: () => SearchEngine.builtIn.first,
+    );
+  }
+
+  BrowserSettings copyWith({
+    String? searchEngineId,
+    String? customSearchTemplate,
+    String? etpLevel,
+    bool? httpsOnly,
+    bool? adBlockEnabled,
+    bool? cosmeticAdBlock,
+    bool? stripTrackingParams,
+    bool? forceDarkGlobal,
+    int? autoSleepMinutes,
+    int? maxWarmTabs,
+    String? themeMode,
+    int? accentColorValue,
+    bool? compactMode,
+    bool? sidebarOnRight,
+    bool? autoHideBottomBar,
+    String? tabViewMode,
+    String? readerTheme,
+    int? readerFontSize,
+    String? spaceLockPin,
+  }) =>
+      BrowserSettings(
+        searchEngineId: searchEngineId ?? this.searchEngineId,
+        customSearchTemplate: customSearchTemplate ?? this.customSearchTemplate,
+        etpLevel: etpLevel ?? this.etpLevel,
+        httpsOnly: httpsOnly ?? this.httpsOnly,
+        adBlockEnabled: adBlockEnabled ?? this.adBlockEnabled,
+        cosmeticAdBlock: cosmeticAdBlock ?? this.cosmeticAdBlock,
+        stripTrackingParams: stripTrackingParams ?? this.stripTrackingParams,
+        forceDarkGlobal: forceDarkGlobal ?? this.forceDarkGlobal,
+        autoSleepMinutes: autoSleepMinutes ?? this.autoSleepMinutes,
+        maxWarmTabs: maxWarmTabs ?? this.maxWarmTabs,
+        themeMode: themeMode ?? this.themeMode,
+        accentColorValue: accentColorValue ?? this.accentColorValue,
+        compactMode: compactMode ?? this.compactMode,
+        sidebarOnRight: sidebarOnRight ?? this.sidebarOnRight,
+        autoHideBottomBar: autoHideBottomBar ?? this.autoHideBottomBar,
+        tabViewMode: tabViewMode ?? this.tabViewMode,
+        readerTheme: readerTheme ?? this.readerTheme,
+        readerFontSize: readerFontSize ?? this.readerFontSize,
+        spaceLockPin: spaceLockPin ?? this.spaceLockPin,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'searchEngineId': searchEngineId,
+        'customSearchTemplate': customSearchTemplate,
+        'etpLevel': etpLevel,
+        'httpsOnly': httpsOnly,
+        'adBlockEnabled': adBlockEnabled,
+        'cosmeticAdBlock': cosmeticAdBlock,
+        'stripTrackingParams': stripTrackingParams,
+        'forceDarkGlobal': forceDarkGlobal,
+        'autoSleepMinutes': autoSleepMinutes,
+        'maxWarmTabs': maxWarmTabs,
+        'themeMode': themeMode,
+        'accentColorValue': accentColorValue,
+        'compactMode': compactMode,
+        'sidebarOnRight': sidebarOnRight,
+        'autoHideBottomBar': autoHideBottomBar,
+        'tabViewMode': tabViewMode,
+        'readerTheme': readerTheme,
+        'readerFontSize': readerFontSize,
+        'spaceLockPin': spaceLockPin,
+      };
+
+  factory BrowserSettings.fromJson(Map<String, dynamic> json) =>
+      BrowserSettings(
+        searchEngineId: (json['searchEngineId'] as String?) ?? 'ddg',
+        customSearchTemplate: (json['customSearchTemplate'] as String?) ?? '',
+        etpLevel: (json['etpLevel'] as String?) ?? 'strict',
+        httpsOnly: (json['httpsOnly'] as bool?) ?? true,
+        adBlockEnabled: (json['adBlockEnabled'] as bool?) ?? true,
+        cosmeticAdBlock: (json['cosmeticAdBlock'] as bool?) ?? true,
+        stripTrackingParams: (json['stripTrackingParams'] as bool?) ?? true,
+        forceDarkGlobal: (json['forceDarkGlobal'] as bool?) ?? false,
+        autoSleepMinutes: (json['autoSleepMinutes'] as int?) ?? 10,
+        maxWarmTabs: (json['maxWarmTabs'] as int?) ?? 5,
+        themeMode: (json['themeMode'] as String?) ?? 'dark',
+        accentColorValue: (json['accentColorValue'] as int?) ?? 0xFF8C9EFF,
+        compactMode: (json['compactMode'] as bool?) ?? false,
+        sidebarOnRight: (json['sidebarOnRight'] as bool?) ?? false,
+        autoHideBottomBar: (json['autoHideBottomBar'] as bool?) ?? true,
+        tabViewMode: (json['tabViewMode'] as String?) ?? 'sidebar',
+        readerTheme: (json['readerTheme'] as String?) ?? 'dark',
+        readerFontSize: (json['readerFontSize'] as int?) ?? 18,
+        spaceLockPin: (json['spaceLockPin'] as String?) ?? '1234',
+      );
+
+  String encode() => jsonEncode(toJson());
+}

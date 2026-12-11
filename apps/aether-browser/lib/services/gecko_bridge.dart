@@ -1,0 +1,303 @@
+import 'dart:async';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import '../models/browser_models.dart';
+
+class GeckoBridge {
+  GeckoBridge._();
+  static final GeckoBridge instance = GeckoBridge._();
+
+  static const MethodChannel _method = MethodChannel('com.aether.browser/engine');
+  static const EventChannel _events = EventChannel('com.aether.browser/events');
+
+  Stream<Map<String, dynamic>>? _eventStream;
+
+  bool get isSupportedPlatform =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+  Stream<Map<String, dynamic>> get events {
+    if (!isSupportedPlatform) {
+      return const Stream.empty();
+    }
+    _eventStream ??= _events.receiveBroadcastStream().map((event) {
+      if (event is Map) {
+        return Map<String, dynamic>.from(event);
+      }
+      return <String, dynamic>{};
+    });
+    return _eventStream!;
+  }
+
+  Future<T?> _invoke<T>(String method, [Map<String, dynamic>? args]) async {
+    if (!isSupportedPlatform) return null;
+    try {
+      return await _method.invokeMethod<T>(method, args);
+    } on MissingPluginException {
+      return null;
+    } catch (e) {
+      debugPrint('[GeckoBridge] $method failed: $e');
+      return null;
+    }
+  }
+
+  Future<void> switchTab({
+    required String tabId,
+    required String url,
+    required bool isPrivate,
+    required bool desktopMode,
+    String? contextId,
+    bool loadIfNew = true,
+  }) async {
+    await _invoke('switchTab', {
+      'tabId': tabId,
+      'url': url,
+      'isPrivate': isPrivate,
+      'desktopMode': desktopMode,
+      'contextId': contextId,
+      'loadIfNew': loadIfNew,
+    });
+  }
+
+  Future<void> attachSplitTab({
+    required String tabId,
+    required String url,
+    required bool isPrivate,
+    required bool desktopMode,
+    String? contextId,
+  }) async {
+    await _invoke('attachSplitTab', {
+      'tabId': tabId,
+      'url': url,
+      'isPrivate': isPrivate,
+      'desktopMode': desktopMode,
+      'contextId': contextId,
+    });
+  }
+
+  Future<void> detachSplit() async {
+    await _invoke('detachSplit');
+  }
+
+  Future<void> openGlance({
+    required String url,
+    required bool isPrivate,
+    String? contextId,
+  }) async {
+    await _invoke('openGlance', {
+      'url': url,
+      'isPrivate': isPrivate,
+      'contextId': contextId,
+    });
+  }
+
+  Future<void> promoteGlance(String newTabId) async {
+    await _invoke('promoteGlance', {'tabId': newTabId});
+  }
+
+  Future<void> closeGlance() async {
+    await _invoke('closeGlance');
+  }
+
+  Future<void> loadUrl({required String tabId, required String url}) async {
+    await _invoke('loadUrl', {'tabId': tabId, 'url': url});
+  }
+
+  Future<void> goBack(String tabId) async {
+    await _invoke('goBack', {'tabId': tabId});
+  }
+
+  Future<void> goForward(String tabId) async {
+    await _invoke('goForward', {'tabId': tabId});
+  }
+
+  Future<void> reload(String tabId, {bool bypassCache = false}) async {
+    await _invoke('reload', {'tabId': tabId, 'bypassCache': bypassCache});
+  }
+
+  Future<void> stop(String tabId) async {
+    await _invoke('stop', {'tabId': tabId});
+  }
+
+  Future<void> setDesktopMode(String tabId, bool enabled) async {
+    await _invoke('setDesktopMode', {'tabId': tabId, 'enabled': enabled});
+  }
+
+  Future<void> sleepTab(String tabId) async {
+    await _invoke('sleepTab', {'tabId': tabId});
+  }
+
+  Future<void> closeTab(String tabId) async {
+    await _invoke('closeTab', {'tabId': tabId});
+  }
+
+  Future<void> setViewportVisible(bool visible) async {
+    await _invoke('setViewportVisible', {'visible': visible});
+  }
+
+  Future<void> findInPage(String tabId, String query,
+      {bool backwards = false}) async {
+    await _invoke('findInPage', {
+      'tabId': tabId,
+      'query': query,
+      'backwards': backwards,
+    });
+  }
+
+  Future<void> clearFind(String tabId) async {
+    await _invoke('clearFind', {'tabId': tabId});
+  }
+
+  Future<void> updatePrivacySettings({
+    required String etpLevel,
+    required bool httpsOnly,
+    required bool darkPreferred,
+  }) async {
+    await _invoke('updatePrivacySettings', {
+      'etpLevel': etpLevel,
+      'httpsOnly': httpsOnly,
+      'darkPreferred': darkPreferred,
+    });
+  }
+
+  Future<void> clearBrowsingData({
+    bool cache = true,
+    bool cookies = true,
+    bool siteData = true,
+  }) async {
+    await _invoke('clearBrowsingData', {
+      'cache': cache,
+      'cookies': cookies,
+      'siteData': siteData,
+    });
+  }
+
+  Future<void> syncCoreExtensionConfig({
+    required bool adBlockEnabled,
+    required bool cosmeticAdBlock,
+    required List<String> allowlistedHosts,
+    required List<String> customFilterRules,
+    required bool forceDarkGlobal,
+    required Map<String, bool> forceDarkSites,
+    required Map<String, List<String>> zappedSelectors,
+    required Map<String, SiteBoost> boosts,
+    required List<UserscriptRule> userscripts,
+  }) async {
+    await _invoke('syncCoreExtensionConfig', {
+      'adBlockEnabled': adBlockEnabled,
+      'cosmeticAdBlock': cosmeticAdBlock,
+      'allowlistedHosts': allowlistedHosts,
+      'customFilterRules': customFilterRules,
+      'forceDarkGlobal': forceDarkGlobal,
+      'forceDarkSites': forceDarkSites,
+      'zappedSelectors': zappedSelectors,
+      'boosts': boosts.map((k, v) => MapEntry(k, v.toJson())),
+      'userscripts': userscripts.map((u) => u.toJson()).toList(),
+    });
+  }
+
+  Future<void> toggleReaderMode({
+    required String theme,
+    required int fontSize,
+  }) async {
+    await _invoke('toggleReaderMode', {
+      'theme': theme,
+      'fontSize': fontSize,
+    });
+  }
+
+  Future<void> toggleZapper() async {
+    await _invoke('toggleZapper');
+  }
+
+  Future<void> evalJs(String code) async {
+    await _invoke('evalJs', {'code': code});
+  }
+
+  Future<List<InstalledExtension>> listExtensions() async {
+    final res = await _invoke<List<dynamic>>('listExtensions');
+    if (res == null) return [];
+    return res
+        .whereType<Map>()
+        .map((m) => InstalledExtension.fromMap(m))
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> installExtension(String xpiUrl) async {
+    final res = await _invoke<Map<dynamic, dynamic>>('installExtension', {
+      'url': xpiUrl,
+    });
+    if (res == null) {
+      return {'ok': false, 'error': 'Engine unavailable'};
+    }
+    return Map<String, dynamic>.from(res);
+  }
+
+  Future<bool> setExtensionEnabled(String id, bool enabled) async {
+    final res = await _invoke<bool>('setExtensionEnabled', {
+      'id': id,
+      'enabled': enabled,
+    });
+    return res ?? false;
+  }
+
+  Future<bool> setExtensionPrivateAllowed(String id, bool allowed) async {
+    final res = await _invoke<bool>('setExtensionPrivateAllowed', {
+      'id': id,
+      'allowed': allowed,
+    });
+    return res ?? false;
+  }
+
+  Future<bool> uninstallExtension(String id) async {
+    final res = await _invoke<bool>('uninstallExtension', {'id': id});
+    return res ?? false;
+  }
+
+  Future<void> triggerExtensionAction(String id) async {
+    await _invoke('triggerExtensionAction', {'id': id});
+  }
+
+  Future<void> respondInstallPrompt(String requestId, bool allow) async {
+    await _invoke('respondInstallPrompt', {
+      'requestId': requestId,
+      'allow': allow,
+    });
+  }
+
+  Future<void> respondJsPrompt({
+    required String promptId,
+    required bool confirmed,
+    String? textValue,
+    int? choiceIndex,
+  }) async {
+    await _invoke('respondJsPrompt', {
+      'promptId': promptId,
+      'confirmed': confirmed,
+      'textValue': textValue,
+      'choiceIndex': choiceIndex,
+    });
+  }
+
+  Future<void> startDownload({
+    required String url,
+    required String filename,
+    String? mimeType,
+  }) async {
+    await _invoke('startDownload', {
+      'url': url,
+      'filename': filename,
+      'mimeType': mimeType ?? 'application/octet-stream',
+    });
+  }
+
+  Future<void> openDownloadedFile(String filePath, String mimeType) async {
+    await _invoke('openDownloadedFile', {
+      'filePath': filePath,
+      'mimeType': mimeType,
+    });
+  }
+
+  Future<String?> getInitialIntentUrl() async {
+    return await _invoke<String>('getInitialIntentUrl');
+  }
+}
