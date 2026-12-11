@@ -394,6 +394,7 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
                           accentColor: spaceColor,
                           size: 24,
                           borderRadius: 7,
+                          isPrivate: chrome.isPrivate,
                         ),
                         const SizedBox(width: 8),
                       ] else ...[

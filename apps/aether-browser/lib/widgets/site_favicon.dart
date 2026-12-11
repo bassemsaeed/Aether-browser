@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -23,6 +24,7 @@ class SiteFavicon extends StatelessWidget {
     this.size = 32,
     this.borderRadius = 10,
     this.opacity = 1.0,
+    this.isPrivate = false,
   });
 
   /// Single quantized cache dimension shared across all icon sizes (16..38 dp).
@@ -35,11 +37,32 @@ class SiteFavicon extends StatelessWidget {
   final double size;
   final double borderRadius;
   final double opacity;
+  final bool isPrivate;
 
   static bool _isSvgUrl(String candidate) {
     final uri = Uri.tryParse(candidate);
     final path = (uri?.path ?? candidate).toLowerCase();
     return path.endsWith('.svg') || path.endsWith('.svgz');
+  }
+
+  static bool _isLocalOrPrivateHost(String host) {
+    final h = host.toLowerCase();
+    if (h == 'localhost' ||
+        h == '::1' ||
+        h.endsWith('.local') ||
+        h.endsWith('.internal') ||
+        h.startsWith('127.') ||
+        h.startsWith('10.') ||
+        h.startsWith('192.168.') ||
+        h.startsWith('169.254.')) {
+      return true;
+    }
+    if (h.startsWith('172.')) {
+      final parts = h.split('.');
+      final second = parts.length > 1 ? int.tryParse(parts[1]) : null;
+      if (second != null && second >= 16 && second <= 31) return true;
+    }
+    return false;
   }
 
   String? _resolveIconUrl() {
@@ -48,11 +71,12 @@ class SiteFavicon extends StatelessWidget {
         !_isSvgUrl(faviconUrl)) {
       return faviconUrl;
     }
+    if (isPrivate) return null;
     final uri = Uri.tryParse(url);
     final host = uri?.host ?? '';
-    if (host.isEmpty) return null;
+    if (host.isEmpty || _isLocalOrPrivateHost(host)) return null;
     final cleanHost = host.startsWith('m.') ? host.substring(2) : host;
-    return 'https://www.google.com/s2/favicons?domain=$cleanHost&sz=128';
+    return 'https://www.google.com/s2/favicons?domain=${Uri.encodeQueryComponent(cleanHost)}&sz=128';
   }
 
   Widget _buildFallback() {
@@ -103,7 +127,7 @@ class SiteFavicon extends StatelessWidget {
 
     final ImageProvider baseProvider = kIsWeb
         ? NetworkImage(resolved)
-        : _DiskCachedFaviconProvider(resolved);
+        : _DiskCachedFaviconProvider(resolved, persistToDisk: !isPrivate);
     final ImageProvider provider = ResizeImage(
       baseProvider,
       width: _cachePx,
@@ -143,6 +167,7 @@ class SiteFavicon extends StatelessWidget {
 class _FaviconDiskCache {
   static const int _maxEntries = 200;
   static const int _pruneInterval = 25;
+  static const int _maxFaviconBytes = 512 * 1024; // 512 KB OOM guard
 
   static final Map<String, Future<Uint8List?>> _inFlight = {};
   static HttpClient? _httpClient;
@@ -189,38 +214,49 @@ class _FaviconDiskCache {
     return false;
   }
 
-  static Future<Uint8List?> getOrFetch(String url) {
-    final existing = _inFlight[url];
+  static Future<Uint8List?> getOrFetch(
+    String url, {
+    bool persistToDisk = true,
+  }) {
+    final key = persistToDisk ? url : 'priv:$url';
+    final existing = _inFlight[key];
     if (existing != null) return existing;
 
-    final future = _loadOrFetch(url).whenComplete(() {
-      _inFlight.remove(url);
+    final future = _loadOrFetch(url, persistToDisk: persistToDisk).whenComplete(() {
+      _inFlight.remove(key);
     });
-    _inFlight[url] = future;
+    _inFlight[key] = future;
     return future;
   }
 
-  static Future<Uint8List?> _loadOrFetch(String url) async {
+  static Future<Uint8List?> _loadOrFetch(
+    String url, {
+    required bool persistToDisk,
+  }) async {
     final dir = _getCacheDir();
     final file = File('${dir.path}/${_keyForUrl(url)}.img');
 
-    // 1. Check persistent disk cache first
-    try {
-      if (await file.exists()) {
-        final bytes = await file.readAsBytes();
-        if (bytes.isNotEmpty && !_looksLikeSvg(bytes)) {
-          // Touch mtime asynchronously for LRU ordering without blocking decode
-          unawaited(
-            file.setLastModified(DateTime.now()).catchError((_) => file),
-          );
-          return bytes;
+    // 1. Check persistent disk cache first (non-private tabs only)
+    if (persistToDisk) {
+      try {
+        if (await file.exists()) {
+          final stat = await file.stat();
+          if (stat.size > 0 && stat.size <= _maxFaviconBytes) {
+            final bytes = await file.readAsBytes();
+            if (bytes.isNotEmpty && !_looksLikeSvg(bytes)) {
+              unawaited(
+                file.setLastModified(DateTime.now()).catchError((_) => file),
+              );
+              return bytes;
+            }
+          }
         }
+      } catch (_) {
+        // Fall through to network fetch on any filesystem read issue
       }
-    } catch (_) {
-      // Fall through to network fetch on any filesystem read issue
     }
 
-    // 2. Fetch over HTTPS/HTTP
+    // 2. Fetch over HTTPS/HTTP with strict 512 KB cap & redirect limit
     try {
       final uri = Uri.tryParse(url);
       if (uri == null || (!uri.isScheme('http') && !uri.isScheme('https'))) {
@@ -230,9 +266,15 @@ class _FaviconDiskCache {
         ..connectionTimeout = const Duration(seconds: 6)
         ..idleTimeout = const Duration(seconds: 15));
       final req = await client.getUrl(uri);
+      req.followRedirects = true;
+      req.maxRedirects = 3;
       req.headers.set(HttpHeaders.acceptHeader, 'image/*,*/*;q=0.8');
       final res = await req.close().timeout(const Duration(seconds: 8));
       if (res.statusCode != HttpStatus.ok) {
+        await res.drain<void>();
+        return null;
+      }
+      if (res.contentLength > _maxFaviconBytes) {
         await res.drain<void>();
         return null;
       }
@@ -241,13 +283,24 @@ class _FaviconDiskCache {
         await res.drain<void>();
         return null;
       }
-      final bytes = await consolidateHttpClientResponseBytes(res);
+      final builder = BytesBuilder(copy: false);
+      var total = 0;
+      await for (final chunk in res.timeout(const Duration(seconds: 8))) {
+        total += chunk.length;
+        if (total > _maxFaviconBytes) {
+          return null;
+        }
+        builder.add(chunk);
+      }
+      final bytes = builder.takeBytes();
       if (bytes.isEmpty || _looksLikeSvg(bytes)) {
         return null;
       }
 
-      // 3. Persist asynchronously to disk cache
-      unawaited(_writeAndMaybePrune(dir, file, bytes));
+      // 3. Persist asynchronously to disk cache (non-private tabs only)
+      if (persistToDisk) {
+        unawaited(_writeAndMaybePrune(dir, file, bytes));
+      }
       return bytes;
     } catch (_) {
       return null;
@@ -298,9 +351,10 @@ class _FaviconDiskCache {
 @immutable
 class _DiskCachedFaviconProvider
     extends ImageProvider<_DiskCachedFaviconProvider> {
-  const _DiskCachedFaviconProvider(this.url);
+  const _DiskCachedFaviconProvider(this.url, {this.persistToDisk = true});
 
   final String url;
+  final bool persistToDisk;
 
   @override
   Future<_DiskCachedFaviconProvider> obtainKey(
@@ -329,7 +383,10 @@ class _DiskCachedFaviconProvider
     _DiskCachedFaviconProvider key,
     ImageDecoderCallback decode,
   ) async {
-    final bytes = await _FaviconDiskCache.getOrFetch(key.url);
+    final bytes = await _FaviconDiskCache.getOrFetch(
+      key.url,
+      persistToDisk: key.persistToDisk,
+    );
     if (bytes == null || bytes.isEmpty) {
       // Evict failed entry so future attempts can retry once online.
       scheduleMicrotask(() {
@@ -344,9 +401,11 @@ class _DiskCachedFaviconProvider
   @override
   bool operator ==(Object other) {
     if (identical(this, other)) return true;
-    return other is _DiskCachedFaviconProvider && other.url == url;
+    return other is _DiskCachedFaviconProvider &&
+        other.url == url &&
+        other.persistToDisk == persistToDisk;
   }
 
   @override
-  int get hashCode => url.hashCode;
+  int get hashCode => Object.hash(url, persistToDisk);
 }

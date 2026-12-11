@@ -159,6 +159,23 @@ function isHostAllowlisted(host) {
   return isHostInAllowlistSet(host, allowlistedSet);
 }
 
+function compileSafeWildcardRegex(pattern, anchor) {
+  if (!pattern || pattern.length > 256) return null;
+  const collapsed = String(pattern).trim().replace(/\*+/g, '*');
+  if (!collapsed) return null;
+  const starCount = (collapsed.match(/\*/g) || []).length;
+  if (starCount > 8) return null;
+  const escaped = collapsed
+    .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+    .replace(/\\\*\\\./g, '(?:[^/]+\\.)?')
+    .replace(/\*/g, '.*');
+  try {
+    return new RegExp(anchor ? '^' + escaped + '$' : escaped, 'i');
+  } catch (_) {
+    return null;
+  }
+}
+
 function matchesUserScriptPattern(pattern, url, host) {
   if (!pattern || !url) return false;
   const trimmed = String(pattern).trim();
@@ -169,15 +186,8 @@ function matchesUserScriptPattern(pattern, url, host) {
     const target = trimmed.toLowerCase();
     return host === target || host.endsWith('.' + target);
   }
-  const escaped = trimmed
-    .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
-    .replace(/\\\*\\\./g, '(?:[^/]+\\.)?')
-    .replace(/\*/g, '.*');
-  try {
-    return new RegExp('^' + escaped + '$', 'i').test(url);
-  } catch (_) {
-    return false;
-  }
+  const re = compileSafeWildcardRegex(trimmed, true);
+  return re ? re.test(url) : false;
 }
 
 // --- Filter Cache Compilation ---
@@ -199,13 +209,13 @@ function rebuildFilterRulesCache() {
 
   for (const raw of (config.customFilterRules || [])) {
     const line = String(raw || '').trim();
-    if (!line || line.startsWith('!') || line.startsWith('# ')) continue;
+    if (!line || line.length > 512 || line.startsWith('!') || line.startsWith('# ')) continue;
     // Cosmetic rule: example.com##.selector or ##.selector
     const cosIdx = line.indexOf('##');
     if (cosIdx >= 0) {
       const host = normalizeHostKey(line.slice(0, cosIdx)) || '*';
       const selector = line.slice(cosIdx + 2).trim();
-      if (selector) {
+      if (selector && !selector.toLowerCase().includes('</style')) {
         customCosmeticRules.push({ host, selector });
       }
       continue;
@@ -223,12 +233,8 @@ function rebuildFilterRulesCache() {
       customUrlFilters.push(line);
     }
     if (!HAS_DNR) {
-      try {
-        const escaped = line
-          .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
-          .replace(/\*/g, '.*');
-        customUrlRegexes.push(new RegExp(escaped, 'i'));
-      } catch (_) {}
+      const re = compileSafeWildcardRegex(line, false);
+      if (re) customUrlRegexes.push(re);
     }
   }
 }

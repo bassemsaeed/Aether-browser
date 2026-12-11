@@ -609,7 +609,14 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
     alertsVersionNotifier.value += 1;
   }
 
+  @override
+  void notifyListeners() {
+    if (_disposed) return;
+    super.notifyListeners();
+  }
+
   void _syncAllScopedNotifiers({bool bumpTabs = false}) {
+    if (_disposed) return;
     _syncActiveTabChrome();
     _syncLayoutMode();
     _syncBottomBarHidden();
@@ -1883,7 +1890,7 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
   BrowserSpace? matchSpaceRoute(String url) {
     for (final space in _spaces) {
       final pattern = space.routingPattern.trim();
-      if (pattern.isEmpty) continue;
+      if (pattern.isEmpty || pattern.length > 256) continue;
       final regExp = _routingRegExpCache.putIfAbsent(pattern, () {
         try {
           return RegExp(pattern, caseSensitive: false);
@@ -1918,7 +1925,13 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   bool unlockSpacesWithPin(String pin) {
-    if (pin == _settings.spaceLockPin) {
+    if (SpacePinHasher.verify(pin, _settings.spaceLockPin)) {
+      if (!SpacePinHasher.isHashed(_settings.spaceLockPin)) {
+        _settings = _settings.copyWith(
+          spaceLockPin: SpacePinHasher.hashPin(pin),
+        );
+        _schedulePersist(boot: true);
+      }
       for (final s in _spaces) {
         if (s.isLocked) _unlockedSpaceIds.add(s.id);
       }
@@ -2300,6 +2313,7 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
       } else {
         await _attachTabToEngine(tab);
       }
+      if (_disposed) return tab;
     }
     _enforceMaxWarmTabs(emitNotify: false);
     if (!tab.isPrivate) {
@@ -2998,8 +3012,7 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
     if (lower.startsWith('http://') ||
         lower.startsWith('https://') ||
         lower.startsWith('about:') ||
-        lower.startsWith('moz-extension:') ||
-        lower.startsWith('file://')) {
+        lower.startsWith('moz-extension:')) {
       return true;
     }
     if (!trimmed.contains(' ')) {
@@ -3022,8 +3035,7 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
     if (lower.startsWith('http://') ||
         lower.startsWith('https://') ||
         lower.startsWith('about:') ||
-        lower.startsWith('moz-extension:') ||
-        lower.startsWith('file://')) {
+        lower.startsWith('moz-extension:')) {
       return trimmed;
     }
 
@@ -3817,29 +3829,33 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> updateSettings(BrowserSettings next) async {
     final prev = _settings;
-    final themeChanged = next.themeMode != prev.themeMode ||
-        next.accentColorValue != prev.accentColorValue;
-    final privacyChanged = next.etpLevel != prev.etpLevel ||
-        next.httpsOnly != prev.httpsOnly ||
-        next.themeMode != prev.themeMode;
-    final coreExtChanged = next.adBlockEnabled != prev.adBlockEnabled ||
-        next.forceDarkGlobal != prev.forceDarkGlobal ||
-        next.cosmeticAdBlock != prev.cosmeticAdBlock ||
-        next.youtubeAppMode != prev.youtubeAppMode ||
-        next.youtubeBackgroundPlay != prev.youtubeBackgroundPlay;
+    final sanitized = next.spaceLockPin.isNotEmpty &&
+            !SpacePinHasher.isHashed(next.spaceLockPin)
+        ? next.copyWith(spaceLockPin: SpacePinHasher.hashPin(next.spaceLockPin))
+        : next;
+    final themeChanged = sanitized.themeMode != prev.themeMode ||
+        sanitized.accentColorValue != prev.accentColorValue;
+    final privacyChanged = sanitized.etpLevel != prev.etpLevel ||
+        sanitized.httpsOnly != prev.httpsOnly ||
+        sanitized.themeMode != prev.themeMode;
+    final coreExtChanged = sanitized.adBlockEnabled != prev.adBlockEnabled ||
+        sanitized.forceDarkGlobal != prev.forceDarkGlobal ||
+        sanitized.cosmeticAdBlock != prev.cosmeticAdBlock ||
+        sanitized.youtubeAppMode != prev.youtubeAppMode ||
+        sanitized.youtubeBackgroundPlay != prev.youtubeBackgroundPlay;
     final mediaChanged =
-        next.youtubeBackgroundPlay != prev.youtubeBackgroundPlay ||
-            next.youtubeAutoPip != prev.youtubeAutoPip;
-    final dohChanged = next.dohProvider != prev.dohProvider;
+        sanitized.youtubeBackgroundPlay != prev.youtubeBackgroundPlay ||
+            sanitized.youtubeAutoPip != prev.youtubeAutoPip;
+    final dohChanged = sanitized.dohProvider != prev.dohProvider;
     final prevAutoHide = prev.autoHideBottomBar || prev.compactMode;
-    final nextAutoHide = next.autoHideBottomBar || next.compactMode;
+    final nextAutoHide = sanitized.autoHideBottomBar || sanitized.compactMode;
     final autoHideChanged = prevAutoHide != nextAutoHide;
 
-    _settings = next;
+    _settings = sanitized;
     if (themeChanged) {
       themeNotifier.value = (
-        themeMode: next.themeMode,
-        accent: next.accentColorValue,
+        themeMode: sanitized.themeMode,
+        accent: sanitized.accentColorValue,
       );
     }
     if (!nextAutoHide && _bottomBarHidden) {

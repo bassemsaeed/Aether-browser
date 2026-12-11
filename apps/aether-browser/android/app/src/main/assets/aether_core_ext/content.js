@@ -158,8 +158,8 @@
   }
 
   function matchesPattern(pattern, url) {
-    if (!pattern || !url) return false;
-    const trimmed = pattern.trim();
+    if (!pattern || !url || pattern.length > 256) return false;
+    const trimmed = pattern.trim().replace(/\*+/g, '*');
     if (trimmed === '*' || trimmed === '<all_urls>' || trimmed === '*://*/*') {
       return true;
     }
@@ -168,6 +168,7 @@
       const target = trimmed.toLowerCase();
       return h === target || h.endsWith('.' + target);
     }
+    if ((trimmed.match(/\*/g) || []).length > 8) return false;
     const escaped = trimmed
       .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
       .replace(/\\\*\\\./g, '(?:[^/]+\\.)?')
@@ -177,6 +178,13 @@
     } catch (_) {
       return false;
     }
+  }
+
+  function isSafeCssSelector(sel) {
+    return typeof sel === 'string' &&
+      sel.length > 0 &&
+      sel.length <= 512 &&
+      !sel.toLowerCase().includes('</style');
   }
 
   // --- Smart Force Dark ---
@@ -231,7 +239,7 @@
       return;
     }
 
-    const extraSelectors = getHostCustomCosmeticSelectors();
+    const extraSelectors = getHostCustomCosmeticSelectors().filter(isSafeCssSelector);
     const needBaseFallback = !currentConfig.staticCosmeticRegistered;
     if (!needBaseFallback && extraSelectors.length === 0) {
       setStyleText('aether-cosmetic-adblock', '');
@@ -247,7 +255,7 @@
 
   // --- Zapped Elements (Zen Boosts Element Zapper) ---
   function applyZappedElements() {
-    const selectors = getHostZappedSelectors();
+    const selectors = getHostZappedSelectors().filter(isSafeCssSelector);
     if (!selectors.length) {
       setStyleText('aether-zapped-style', '');
       return;
@@ -481,8 +489,11 @@
     applyUserscripts(phase);
   }
 
-  browser.runtime.onMessage.addListener((message) => {
+  browser.runtime.onMessage.addListener((message, sender) => {
     if (!message || typeof message !== 'object') return;
+    if (sender && sender.id && browser.runtime && browser.runtime.id && sender.id !== browser.runtime.id) {
+      return;
+    }
     if (message.type === 'configUpdate' && message.config) {
       const prevDark = forceDarkApplied;
       currentConfig = message.config;

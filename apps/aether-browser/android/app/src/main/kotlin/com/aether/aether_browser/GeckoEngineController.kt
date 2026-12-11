@@ -436,10 +436,10 @@ class GeckoEngineController(
             for (i in 0 until toEvict) {
                 sleepTab(candidates[i].tabId)
             }
-            // Also move any lingering in-heap savedState for sleeping tabs to disk cache
+            // Also move any lingering in-heap savedState for non-private sleeping tabs to disk cache
             for (m in sessions.values) {
                 val st = m.savedState
-                if (m.session == null && st != null) {
+                if (!m.isPrivate && m.session == null && st != null) {
                     persistSessionStateToDisk(m.tabId, st)
                     m.hasDiskSavedState = true
                     m.savedState = null
@@ -448,6 +448,7 @@ class GeckoEngineController(
         }
     }
 
+    @androidx.annotation.OptIn(markerClass = [org.mozilla.geckoview.ExperimentalGeckoViewApi::class])
     fun dispose() {
         isDisposed = true
         // 1. Cancel all pending timers/runnables BEFORE posting any fallback main-thread cleanup
@@ -537,6 +538,7 @@ class GeckoEngineController(
         } catch (_: Exception) {}
     }
 
+    @androidx.annotation.OptIn(markerClass = [org.mozilla.geckoview.ExperimentalGeckoViewApi::class])
     private fun setSessionMediaKeepAlive(session: GeckoSession?, keepAlive: Boolean) {
         if (session == null) return
         try {
@@ -2026,8 +2028,10 @@ class GeckoEngineController(
                     result.success(mapOf("ok" to false, "error" to "No active page"))
                     return
                 }
-                val safeName = rawTitle.replace(Regex("[^a-zA-Z0-9._\\- ]"), "_")
-                    .trim()
+                val safeName = rawTitle
+                    .replace("..", "_")
+                    .replace(Regex("[^a-zA-Z0-9._\\- ]"), "_")
+                    .trim(' ', '.', '_')
                     .take(64)
                     .ifBlank { "Aether_Page" } + ".pdf"
                 session.saveAsPdf().accept(
@@ -2100,8 +2104,8 @@ class GeckoEngineController(
             }
 
             "shareText" -> {
-                val title = call.argument<String>("title") ?: ""
-                val text = call.argument<String>("text") ?: ""
+                val title = (call.argument<String>("title") ?: "").take(512)
+                val text = (call.argument<String>("text") ?: "").take(32768)
                 if (text.isNotBlank()) {
                     try {
                         val sendIntent = Intent(Intent.ACTION_SEND).apply {
@@ -2195,9 +2199,9 @@ class GeckoEngineController(
             }
 
             "installExtension" -> {
-                val url = call.argument<String>("url") ?: ""
-                if (url.isEmpty()) {
-                    result.success(mapOf("ok" to false, "error" to "Empty extension URL"))
+                val url = (call.argument<String>("url") ?: "").trim()
+                if (!url.startsWith("https://", ignoreCase = true)) {
+                    result.success(mapOf("ok" to false, "error" to "Only HTTPS extension URLs are allowed"))
                     return
                 }
                 val rt = ensureRuntimeInitialized()
@@ -2306,7 +2310,11 @@ class GeckoEngineController(
                     val response = when (prompt) {
                         is GeckoSession.PromptDelegate.AlertPrompt -> prompt.dismiss()
                         is GeckoSession.PromptDelegate.ButtonPrompt -> {
-                            if (confirmed) prompt.confirm(0) else prompt.dismiss()
+                            if (confirmed) {
+                                prompt.confirm(GeckoSession.PromptDelegate.ButtonPrompt.Type.POSITIVE)
+                            } else {
+                                prompt.dismiss()
+                            }
                         }
                         is GeckoSession.PromptDelegate.TextPrompt -> {
                             if (confirmed) prompt.confirm(textValue ?: "") else prompt.dismiss()
@@ -2336,15 +2344,20 @@ class GeckoEngineController(
             }
 
             "openDownloadedFile" -> {
-                val path = call.argument<String>("filePath") ?: ""
-                val mimeType = call.argument<String>("mimeType") ?: "*/*"
+                val path = (call.argument<String>("filePath") ?: "").trim()
+                val mimeType = (call.argument<String>("mimeType") ?: "*/*").ifBlank { "*/*" }
                 if (path.isNotEmpty()) {
                     try {
-                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(Uri.parse(path), mimeType)
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        val parsed = Uri.parse(path)
+                        if (parsed.scheme.equals("content", ignoreCase = true)) {
+                            val intent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(parsed, mimeType)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            appContext.startActivity(intent)
+                        } else {
+                            Log.w(TAG, "Blocked non-content URI in openDownloadedFile: ${parsed.scheme}")
                         }
-                        appContext.startActivity(intent)
                     } catch (e: Exception) {
                         Log.w(TAG, "Cannot open downloaded file: ${e.message}")
                     }
@@ -2590,7 +2603,7 @@ class GeckoEngineController(
     // --- Disk-backed SessionState cache for sleeping tabs ---
 
     private fun sessionStateFile(tabId: String): File {
-        val safeId = tabId.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(96)
+        val safeId = tabId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(96).ifEmpty { "tab" }
         return File(sessionStateDir, "$safeId.json")
     }
 
@@ -2660,7 +2673,7 @@ class GeckoEngineController(
             managed.sleepClosingSession = null
         }
         val leftover = managed.savedState
-        if (leftover != null && !managed.hasDiskSavedState) {
+        if (!managed.isPrivate && leftover != null && !managed.hasDiskSavedState) {
             persistSessionStateToDisk(managed.tabId, leftover)
             managed.hasDiskSavedState = true
             managed.savedState = null
@@ -2692,6 +2705,7 @@ class GeckoEngineController(
         }
     }
 
+    @androidx.annotation.OptIn(markerClass = [org.mozilla.geckoview.ExperimentalGeckoViewApi::class])
     private fun closeTab(tabId: String) {
         val managed = sessions.remove(tabId)
         blockedBatches.remove(tabId)
@@ -2998,8 +3012,10 @@ class GeckoEngineController(
                 request: GeckoSession.NavigationDelegate.LoadRequest
             ): GeckoResult<AllowOrDeny> {
                 val uri = request.uri
-                if (uri.lowercase().endsWith(".xpi") ||
-                    (uri.contains("addons.mozilla.org") && uri.contains("/downloads/file/") && uri.contains(".xpi"))
+                val lower = uri.lowercase()
+                if (lower.startsWith("https://") &&
+                    (lower.endsWith(".xpi") ||
+                        (lower.contains("addons.mozilla.org") && lower.contains("/downloads/file/") && lower.contains(".xpi")))
                 ) {
                     emitEvent(mapOf("type" to "xpiDetected", "url" to uri))
                     return GeckoResult.fromValue(AllowOrDeny.DENY)
@@ -3011,13 +3027,16 @@ class GeckoEngineController(
                 session: GeckoSession,
                 uri: String
             ): GeckoResult<GeckoSession> {
-                emitEvent(
-                    mapOf(
-                        "type" to "newTabRequest",
-                        "url" to uri,
-                        "openerTabId" to tabId
+                val lower = uri.trim().lowercase()
+                if (lower.startsWith("https://") || lower.startsWith("http://") || lower == "about:blank") {
+                    emitEvent(
+                        mapOf(
+                            "type" to "newTabRequest",
+                            "url" to uri,
+                            "openerTabId" to tabId
+                        )
                     )
-                )
+                }
                 return GeckoResult.fromValue(null)
             }
         }
@@ -3057,9 +3076,13 @@ class GeckoEngineController(
                 sessionState: GeckoSession.SessionState
             ) {
                 if (managed.sleepClosingSession === session) {
-                    persistSessionStateToDisk(tabId, sessionState)
-                    managed.hasDiskSavedState = true
-                    managed.savedState = null
+                    if (!managed.isPrivate) {
+                        persistSessionStateToDisk(tabId, sessionState)
+                        managed.hasDiskSavedState = true
+                        managed.savedState = null
+                    } else {
+                        managed.savedState = sessionState
+                    }
                     finishSleepClose(managed, session)
                 } else {
                     managed.savedState = sessionState
@@ -3106,7 +3129,7 @@ class GeckoEngineController(
                 val mime = response.headers["Content-Type"] ?: "application/octet-stream"
                 val disp = response.headers["Content-Disposition"]
                 val filename = URLUtil.guessFileName(uri, disp, mime)
-                if (filename.lowercase().endsWith(".xpi")) {
+                if (uri.startsWith("https://", ignoreCase = true) && filename.lowercase().endsWith(".xpi")) {
                     emitEvent(mapOf("type" to "xpiDetected", "url" to uri))
                 } else {
                     enqueueSystemDownload(uri, filename, mime)
@@ -3238,18 +3261,37 @@ class GeckoEngineController(
         } catch (_: Exception) {}
     }
 
+    private fun sanitizeDownloadFilename(raw: String): String {
+        val base = raw
+            .replace('\\', '/')
+            .substringAfterLast('/')
+            .replace("..", "_")
+            .replace(Regex("[\\x00-\\x1F<>:\"|?*]"), "_")
+            .trim(' ', '.', '_')
+            .take(120)
+        return base.ifBlank { "download" }
+    }
+
     private fun enqueueSystemDownload(url: String, filename: String, mimeType: String) {
         if (isDisposed) return
+        val trimmedUrl = url.trim()
+        if (!trimmedUrl.startsWith("https://", ignoreCase = true) &&
+            !trimmedUrl.startsWith("http://", ignoreCase = true)
+        ) {
+            Log.w(TAG, "Blocked non-HTTP(S) download URI")
+            return
+        }
+        val safeFilename = sanitizeDownloadFilename(filename)
         ensureDownloadReceiverRegistered()
         try {
             ioExecutor.execute {
                 try {
                     val dm = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                    val req = DownloadManager.Request(Uri.parse(url))
-                        .setTitle(filename)
+                    val req = DownloadManager.Request(Uri.parse(trimmedUrl))
+                        .setTitle(safeFilename)
                         .setMimeType(mimeType)
                         .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                        .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename)
+                        .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeFilename)
 
                     val dmId = dm.enqueue(req)
                     val idStr = dmId.toString()
@@ -3259,8 +3301,8 @@ class GeckoEngineController(
                         mapOf(
                             "type" to "downloadStarted",
                             "id" to idStr,
-                            "filename" to filename,
-                            "url" to url,
+                            "filename" to safeFilename,
+                            "url" to trimmedUrl,
                             "mimeType" to mimeType
                         )
                     )

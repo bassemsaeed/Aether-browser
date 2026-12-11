@@ -1973,6 +1973,7 @@ class _CompactRevealPill extends StatelessWidget {
                       accentColor: spaceColor,
                       size: 16,
                       borderRadius: 5,
+                      isPrivate: chrome.isPrivate,
                     ),
                   )
                 else
