@@ -59,8 +59,8 @@ self.AETHER_BLOCKED_DOMAINS = new Set([
   'bounceexchange.com', 'bouncex.net', 'klaviyo.com', 'braze.com', 'appboycdn.com',
   'intercom.io', 'drift.com', 'hubspot.com', 'hs-analytics.net', 'hs-banner.com',
   'hsadspixel.net', 'marketo.net', 'mktoresp.com', 'pardot.com', 'eloqua.com',
-  'bat.bing.com', 'clarity.ms', 'c.bing.com', 'yandex.ru', 'mc.yandex.ru',
-  'an.yandex.ru', 'hm.baidu.com', 'pos.baidu.com', 'cpro.baidu.com',
+  'bat.bing.com', 'c.bing.com', 'mc.yandex.ru', 'an.yandex.ru', 'yandexadexchange.net',
+  'hm.baidu.com', 'pos.baidu.com', 'cpro.baidu.com',
   // Cookie Consent / Annoyance Nag SDKs
   'cdn.cookielaw.org', 'geolocation.onetrust.com', 'consent.cookiebot.com',
   'consentcdn.cookiebot.com', 'cdn.privacy-mgmt.com', 'cmp.quantcast.com',

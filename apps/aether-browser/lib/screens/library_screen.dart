@@ -115,7 +115,13 @@ class _LibraryScreenState extends State<LibraryScreen>
         .toList();
 
     if (items.isEmpty) {
-      return const Center(child: Text('No bookmarks saved yet.'));
+      return Center(
+        child: Text(
+          q.isEmpty
+              ? 'No bookmarks saved yet.'
+              : 'No bookmarks match "$q".',
+        ),
+      );
     }
 
     return ListView.separated(
@@ -168,7 +174,13 @@ class _LibraryScreenState extends State<LibraryScreen>
         .toList();
 
     if (items.isEmpty) {
-      return const Center(child: Text('Browsing history is empty.'));
+      return Center(
+        child: Text(
+          q.isEmpty
+              ? 'Browsing history is empty.'
+              : 'No history matches "$q".',
+        ),
+      );
     }
 
     return Column(
@@ -178,7 +190,11 @@ class _LibraryScreenState extends State<LibraryScreen>
           child: Align(
             alignment: Alignment.centerRight,
             child: TextButton.icon(
-              onPressed: ctrl.clearHistory,
+              onPressed: () => _confirmClear(
+                context,
+                title: 'Clear Browsing History?',
+                onConfirm: ctrl.clearHistory,
+              ),
               icon: const Icon(Icons.delete_sweep_outlined, size: 17),
               label: const Text('Clear History'),
             ),
@@ -193,7 +209,7 @@ class _LibraryScreenState extends State<LibraryScreen>
               final h = items[index];
               final dt = DateTime.fromMillisecondsSinceEpoch(h.visitedAt);
               final timeLabel =
-                  '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+                  '${dt.month}/${dt.day} ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
               return Card(
                 child: ListTile(
                   leading: const CircleAvatar(
@@ -242,7 +258,13 @@ class _LibraryScreenState extends State<LibraryScreen>
         .toList();
 
     if (items.isEmpty) {
-      return const Center(child: Text('No recently closed tabs.'));
+      return Center(
+        child: Text(
+          q.isEmpty
+              ? 'No recently closed tabs.'
+              : 'No closed tabs match "$q".',
+        ),
+      );
     }
 
     return ListView.separated(
@@ -270,9 +292,9 @@ class _LibraryScreenState extends State<LibraryScreen>
             ),
             trailing: const Text('Reopen',
                 style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
-            onTap: () async {
-              await ctrl.reopenClosedTab(t);
-              if (context.mounted) Navigator.pop(context);
+            onTap: () {
+              Navigator.pop(context);
+              ctrl.reopenClosedTab(t);
             },
           ),
         );
@@ -293,7 +315,11 @@ class _LibraryScreenState extends State<LibraryScreen>
         .toList();
 
     if (items.isEmpty) {
-      return const Center(child: Text('No downloads yet.'));
+      return Center(
+        child: Text(
+          q.isEmpty ? 'No downloads yet.' : 'No downloads match "$q".',
+        ),
+      );
     }
 
     return Column(
@@ -303,7 +329,11 @@ class _LibraryScreenState extends State<LibraryScreen>
           child: Align(
             alignment: Alignment.centerRight,
             child: TextButton.icon(
-              onPressed: ctrl.clearDownloads,
+              onPressed: () => _confirmClear(
+                context,
+                title: 'Clear Downloads List?',
+                onConfirm: ctrl.clearDownloads,
+              ),
               icon: const Icon(Icons.delete_sweep_outlined, size: 17),
               label: const Text('Clear Downloads'),
             ),
@@ -364,5 +394,33 @@ class _LibraryScreenState extends State<LibraryScreen>
         ),
       ],
     );
+  }
+
+  Future<void> _confirmClear(
+    BuildContext context, {
+    required String title,
+    required VoidCallback onConfirm,
+  }) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: const Text('This action cannot be undone.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.redAccent),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Clear'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      onConfirm();
+    }
   }
 }

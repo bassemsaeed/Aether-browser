@@ -23,13 +23,6 @@ class SearchEngine {
 
   static const List<SearchEngine> builtIn = [
     SearchEngine(
-      id: 'ddg',
-      name: 'DuckDuckGo',
-      queryTemplate: 'https://duckduckgo.com/?q={query}',
-      homeUrl: 'https://duckduckgo.com',
-      badge: 'DDG',
-    ),
-    SearchEngine(
       id: 'google',
       name: 'Google',
       queryTemplate: 'https://www.google.com/search?q={query}',
@@ -42,6 +35,27 @@ class SearchEngine {
       queryTemplate: 'https://search.brave.com/search?q={query}',
       homeUrl: 'https://search.brave.com',
       badge: 'BRV',
+    ),
+    SearchEngine(
+      id: 'ddg',
+      name: 'DuckDuckGo',
+      queryTemplate: 'https://duckduckgo.com/?q={query}',
+      homeUrl: 'https://duckduckgo.com',
+      badge: 'DDG',
+    ),
+    SearchEngine(
+      id: 'perplexity',
+      name: 'Perplexity',
+      queryTemplate: 'https://www.perplexity.ai/search?q={query}',
+      homeUrl: 'https://www.perplexity.ai',
+      badge: 'PPX',
+    ),
+    SearchEngine(
+      id: 'bing',
+      name: 'Bing',
+      queryTemplate: 'https://www.bing.com/search?q={query}',
+      homeUrl: 'https://www.bing.com',
+      badge: 'B',
     ),
     SearchEngine(
       id: 'startpage',
@@ -260,6 +274,13 @@ class BrowserTab {
   final int sortOrder;
 
   bool get isHomePage => url.isEmpty || url == kHomeUrl || url == 'about:blank';
+
+  bool get isYouTube {
+    final h = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+    return h == 'youtube.com' ||
+        h.endsWith('.youtube.com') ||
+        h == 'youtu.be';
+  }
 
   String get displayTitle => customTitle.isNotEmpty ? customTitle : title;
 
@@ -820,7 +841,7 @@ class RecommendedExtension {
 
 class BrowserSettings {
   const BrowserSettings({
-    this.searchEngineId = 'ddg',
+    this.searchEngineId = 'google',
     this.customSearchTemplate = '',
     this.etpLevel = 'strict',
     this.httpsOnly = true,
@@ -834,11 +855,14 @@ class BrowserSettings {
     this.accentColorValue = 0xFF8C9EFF,
     this.compactMode = false,
     this.sidebarOnRight = false,
-    this.autoHideBottomBar = true,
-    this.tabViewMode = 'sidebar', // sidebar | grid | list
+    this.autoHideBottomBar = false,
+    this.tabViewMode = 'sidebar',
     this.readerTheme = 'dark',
     this.readerFontSize = 18,
     this.spaceLockPin = '1234',
+    this.youtubeAppMode = true,
+    this.youtubeBackgroundPlay = true,
+    this.youtubeAutoPip = true,
   });
 
   final String searchEngineId;
@@ -860,6 +884,9 @@ class BrowserSettings {
   final String readerTheme;
   final int readerFontSize;
   final String spaceLockPin;
+  final bool youtubeAppMode;
+  final bool youtubeBackgroundPlay;
+  final bool youtubeAutoPip;
 
   SearchEngine get activeSearchEngine {
     if (searchEngineId == 'custom' &&
@@ -898,6 +925,9 @@ class BrowserSettings {
     String? readerTheme,
     int? readerFontSize,
     String? spaceLockPin,
+    bool? youtubeAppMode,
+    bool? youtubeBackgroundPlay,
+    bool? youtubeAutoPip,
   }) =>
       BrowserSettings(
         searchEngineId: searchEngineId ?? this.searchEngineId,
@@ -919,6 +949,10 @@ class BrowserSettings {
         readerTheme: readerTheme ?? this.readerTheme,
         readerFontSize: readerFontSize ?? this.readerFontSize,
         spaceLockPin: spaceLockPin ?? this.spaceLockPin,
+        youtubeAppMode: youtubeAppMode ?? this.youtubeAppMode,
+        youtubeBackgroundPlay:
+            youtubeBackgroundPlay ?? this.youtubeBackgroundPlay,
+        youtubeAutoPip: youtubeAutoPip ?? this.youtubeAutoPip,
       );
 
   Map<String, dynamic> toJson() => {
@@ -941,11 +975,14 @@ class BrowserSettings {
         'readerTheme': readerTheme,
         'readerFontSize': readerFontSize,
         'spaceLockPin': spaceLockPin,
+        'youtubeAppMode': youtubeAppMode,
+        'youtubeBackgroundPlay': youtubeBackgroundPlay,
+        'youtubeAutoPip': youtubeAutoPip,
       };
 
   factory BrowserSettings.fromJson(Map<String, dynamic> json) =>
       BrowserSettings(
-        searchEngineId: (json['searchEngineId'] as String?) ?? 'ddg',
+        searchEngineId: (json['searchEngineId'] as String?) ?? 'google',
         customSearchTemplate: (json['customSearchTemplate'] as String?) ?? '',
         etpLevel: (json['etpLevel'] as String?) ?? 'strict',
         httpsOnly: (json['httpsOnly'] as bool?) ?? true,
@@ -959,11 +996,15 @@ class BrowserSettings {
         accentColorValue: (json['accentColorValue'] as int?) ?? 0xFF8C9EFF,
         compactMode: (json['compactMode'] as bool?) ?? false,
         sidebarOnRight: (json['sidebarOnRight'] as bool?) ?? false,
-        autoHideBottomBar: (json['autoHideBottomBar'] as bool?) ?? true,
+        autoHideBottomBar: (json['autoHideBottomBar'] as bool?) ?? false,
         tabViewMode: (json['tabViewMode'] as String?) ?? 'sidebar',
         readerTheme: (json['readerTheme'] as String?) ?? 'dark',
         readerFontSize: (json['readerFontSize'] as int?) ?? 18,
         spaceLockPin: (json['spaceLockPin'] as String?) ?? '1234',
+        youtubeAppMode: (json['youtubeAppMode'] as bool?) ?? true,
+        youtubeBackgroundPlay:
+            (json['youtubeBackgroundPlay'] as bool?) ?? true,
+        youtubeAutoPip: (json['youtubeAutoPip'] as bool?) ?? true,
       );
 
   String encode() => jsonEncode(toJson());

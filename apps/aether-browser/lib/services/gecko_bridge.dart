@@ -47,6 +47,7 @@ class GeckoBridge {
     required bool desktopMode,
     String? contextId,
     bool loadIfNew = true,
+    bool forceLoad = false,
   }) async {
     await _invoke('switchTab', {
       'tabId': tabId,
@@ -55,6 +56,29 @@ class GeckoBridge {
       'desktopMode': desktopMode,
       'contextId': contextId,
       'loadIfNew': loadIfNew,
+      'forceLoad': forceLoad,
+    });
+  }
+
+  Future<bool> enterPip() async {
+    final res = await _invoke<bool>('enterPip');
+    return res ?? false;
+  }
+
+  Future<void> setMediaOptions({
+    required bool backgroundPlay,
+    required bool autoPip,
+  }) async {
+    await _invoke('setMediaOptions', {
+      'backgroundPlay': backgroundPlay,
+      'autoPip': autoPip,
+    });
+  }
+
+  Future<void> youtubeCmd(String cmd, {Object? value}) async {
+    await _invoke('youtubeCmd', {
+      'cmd': cmd,
+      'value': ?value,
     });
   }
 
@@ -119,7 +143,15 @@ class GeckoBridge {
   }
 
   Future<void> setDesktopMode(String tabId, bool enabled) async {
-    await _invoke('setDesktopMode', {'tabId': tabId, 'enabled': enabled});
+    await _invoke('setDesktopMode', {'tabId': tabId, 'desktopMode': enabled});
+  }
+
+  Future<void> deactivatePrimary() async {
+    await _invoke('deactivatePrimary');
+  }
+
+  Future<void> setViewportBackgroundColor(int color) async {
+    await _invoke('setViewportBackgroundColor', {'color': color});
   }
 
   Future<void> sleepTab(String tabId) async {
@@ -150,12 +182,13 @@ class GeckoBridge {
   Future<void> updatePrivacySettings({
     required String etpLevel,
     required bool httpsOnly,
-    required bool darkPreferred,
+    required String colorScheme,
   }) async {
     await _invoke('updatePrivacySettings', {
       'etpLevel': etpLevel,
       'httpsOnly': httpsOnly,
-      'darkPreferred': darkPreferred,
+      'colorScheme': colorScheme,
+      'darkPreferred': colorScheme != 'light',
     });
   }
 
@@ -181,6 +214,8 @@ class GeckoBridge {
     required Map<String, List<String>> zappedSelectors,
     required Map<String, SiteBoost> boosts,
     required List<UserscriptRule> userscripts,
+    bool youtubeAppMode = true,
+    bool youtubeBackgroundPlay = true,
   }) async {
     await _invoke('syncCoreExtensionConfig', {
       'adBlockEnabled': adBlockEnabled,
@@ -192,6 +227,8 @@ class GeckoBridge {
       'zappedSelectors': zappedSelectors,
       'boosts': boosts.map((k, v) => MapEntry(k, v.toJson())),
       'userscripts': userscripts.map((u) => u.toJson()).toList(),
+      'youtubeAppMode': youtubeAppMode,
+      'youtubeBackgroundPlay': youtubeBackgroundPlay,
     });
   }
 

@@ -56,9 +56,10 @@ class SettingsScreen extends StatelessWidget {
                       leading: const Icon(Icons.search_rounded),
                       title: const Text('Search Engine'),
                       trailing: DropdownButton<String>(
-                        value: s.searchEngineId == 'custom'
-                            ? 'ddg'
-                            : s.searchEngineId,
+                        value: SearchEngine.builtIn
+                                .any((e) => e.id == s.searchEngineId)
+                            ? s.searchEngineId
+                            : 'google',
                         underline: const SizedBox.shrink(),
                         items: SearchEngine.builtIn
                             .map((e) => DropdownMenuItem(
@@ -68,11 +69,54 @@ class SettingsScreen extends StatelessWidget {
                             .toList(),
                         onChanged: (v) {
                           if (v != null) {
-                            controller
-                                .updateSettings(s.copyWith(searchEngineId: v));
+                            controller.selectSearchEngine(v);
                           }
                         },
                       ),
+                    ),
+                  ],
+                ),
+              ),
+
+              const _SectionTitle('YouTube Native Pro Mode (YouTube Only)'),
+              Card(
+                child: Column(
+                  children: [
+                    SwitchListTile(
+                      secondary: const Icon(
+                        Icons.play_circle_filled_rounded,
+                        color: Color(0xFFFF3B30),
+                      ),
+                      title: const Text('YouTube Native App Experience'),
+                      subtitle: const Text(
+                        'Dedicated YouTube controls bar, sticky video player, ad & app-nag removal (affects YouTube only)',
+                      ),
+                      value: s.youtubeAppMode,
+                      onChanged: (v) => controller
+                          .updateSettings(s.copyWith(youtubeAppMode: v)),
+                    ),
+                    const Divider(height: 1),
+                    SwitchListTile(
+                      secondary: const Icon(Icons.headphones_rounded),
+                      title: const Text('Background Playback'),
+                      subtitle: const Text(
+                        'Keep videos & audio playing in other apps or with screen off, with lock-screen controls',
+                      ),
+                      value: s.youtubeBackgroundPlay,
+                      onChanged: (v) => controller
+                          .updateSettings(s.copyWith(youtubeBackgroundPlay: v)),
+                    ),
+                    const Divider(height: 1),
+                    SwitchListTile(
+                      secondary:
+                          const Icon(Icons.picture_in_picture_alt_rounded),
+                      title: const Text('Auto Picture-in-Picture on Exit'),
+                      subtitle: const Text(
+                        'Automatically shrinks to a floating video-only window when leaving the app while playing',
+                      ),
+                      value: s.youtubeAutoPip,
+                      onChanged: (v) => controller
+                          .updateSettings(s.copyWith(youtubeAutoPip: v)),
                     ),
                   ],
                 ),
@@ -185,13 +229,15 @@ class SettingsScreen extends StatelessWidget {
                     ListTile(
                       leading: const Icon(Icons.memory_rounded),
                       title: const Text('Max Live Tabs in RAM'),
-                      subtitle: const Text('Older background tabs auto-unload smoothly'),
+                      subtitle: const Text(
+                        'Older background tabs auto-unload smoothly',
+                      ),
                       trailing: DropdownButton<int>(
                         value: s.maxWarmTabs,
                         underline: const SizedBox.shrink(),
                         items: const [
-                          DropdownMenuItem(value: 3, child: Text('3 tabs (Ultra Low RAM)')),
-                          DropdownMenuItem(value: 5, child: Text('5 tabs (Optimal)')),
+                          DropdownMenuItem(value: 3, child: Text('3 (Low)')),
+                          DropdownMenuItem(value: 5, child: Text('5 (Opt)')),
                           DropdownMenuItem(value: 8, child: Text('8 tabs')),
                           DropdownMenuItem(value: 12, child: Text('12 tabs')),
                           DropdownMenuItem(value: 0, child: Text('Unlimited')),
@@ -212,26 +258,72 @@ class SettingsScreen extends StatelessWidget {
               Card(
                 child: Column(
                   children: [
-                    ListTile(
-                      leading: const Icon(Icons.palette_outlined),
-                      title: const Text('Theme'),
-                      trailing: DropdownButton<String>(
-                        value: s.themeMode,
-                        underline: const SizedBox.shrink(),
-                        items: const [
-                          DropdownMenuItem(value: 'dark', child: Text('Zen Dark')),
-                          DropdownMenuItem(
-                              value: 'oled', child: Text('OLED Black')),
-                          DropdownMenuItem(
-                              value: 'light', child: Text('Light')),
-                          DropdownMenuItem(
-                              value: 'system', child: Text('System')),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              const Icon(Icons.palette_outlined, size: 20),
+                              const SizedBox(width: 10),
+                              const Text(
+                                'Theme Mode',
+                                style: TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                          SizedBox(
+                            width: double.infinity,
+                            child: SegmentedButton<String>(
+                              showSelectedIcon: false,
+                              style: ButtonStyle(
+                                visualDensity: VisualDensity.compact,
+                                padding: WidgetStateProperty.all(
+                                  const EdgeInsets.symmetric(horizontal: 6),
+                                ),
+                              ),
+                              segments: const [
+                                ButtonSegment(
+                                  value: 'dark',
+                                  label: Text('Dark',
+                                      style: TextStyle(fontSize: 12)),
+                                ),
+                                ButtonSegment(
+                                  value: 'oled',
+                                  label: Text('OLED',
+                                      style: TextStyle(fontSize: 12)),
+                                ),
+                                ButtonSegment(
+                                  value: 'light',
+                                  label: Text('Light',
+                                      style: TextStyle(fontSize: 12)),
+                                ),
+                                ButtonSegment(
+                                  value: 'system',
+                                  label: Text('Auto',
+                                      style: TextStyle(fontSize: 12)),
+                                ),
+                              ],
+                              selected: {
+                                {'dark', 'oled', 'light', 'system'}
+                                        .contains(s.themeMode)
+                                    ? s.themeMode
+                                    : 'dark'
+                              },
+                              onSelectionChanged: (selection) {
+                                final mode = selection.first;
+                                controller.updateSettings(
+                                  s.copyWith(themeMode: mode),
+                                );
+                              },
+                            ),
+                          ),
                         ],
-                        onChanged: (v) {
-                          if (v != null) {
-                            controller.updateSettings(s.copyWith(themeMode: v));
-                          }
-                        },
                       ),
                     ),
                     Padding(
@@ -352,7 +444,7 @@ class SettingsScreen extends StatelessWidget {
           ),
         ],
       ),
-    );
+    ).whenComplete(pinCtrl.dispose);
   }
 
   void _confirmClearData(BuildContext context) {

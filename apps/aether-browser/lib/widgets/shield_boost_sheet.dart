@@ -324,7 +324,6 @@ class _ShieldBoostSheetState extends State<ShieldBoostSheet> {
             spacing: 6,
             runSpacing: 6,
             children: ctrl.customFilterRules
-                .take(8)
                 .map((r) => InputChip(
                       label: Text(r,
                           style: const TextStyle(
@@ -347,6 +346,14 @@ class _ShieldBoostSheetState extends State<ShieldBoostSheet> {
   ) {
     final boost = ctrl.boostForHost(host);
     final darkOn = ctrl.isForceDarkForUrl(tab.url);
+    const allowedFonts = {
+      'default',
+      'system-ui, sans-serif',
+      'Georgia, serif',
+      'monospace',
+    };
+    final safeFont =
+        allowedFonts.contains(boost.fontFamily) ? boost.fontFamily : 'default';
 
     if (tab.isHomePage) {
       return const Padding(
@@ -394,27 +401,35 @@ class _ShieldBoostSheetState extends State<ShieldBoostSheet> {
           title: Text('Enable Zen Boost on $host',
               style: const TextStyle(fontWeight: FontWeight.w600)),
           value: boost.enabled,
-          onChanged: (v) =>
-              ctrl.saveBoostForHost(host, boost.copyWith(enabled: v)),
+          onChanged: (v) => ctrl.saveBoostForHost(
+            host,
+            boost.copyWith(enabled: v, customCss: _cssCtrl.text),
+          ),
         ),
         Row(
           children: [
             const Text('Font', style: TextStyle(fontSize: 13)),
             const Spacer(),
             DropdownButton<String>(
-              value: boost.fontFamily,
+              value: safeFont,
               underline: const SizedBox.shrink(),
               items: const [
                 DropdownMenuItem(value: 'default', child: Text('Site Default')),
-                DropdownMenuItem(value: 'system-ui, sans-serif', child: Text('Clean Sans')),
-                DropdownMenuItem(value: 'Georgia, serif', child: Text('Editorial Serif')),
+                DropdownMenuItem(
+                    value: 'system-ui, sans-serif', child: Text('Clean Sans')),
+                DropdownMenuItem(
+                    value: 'Georgia, serif', child: Text('Editorial Serif')),
                 DropdownMenuItem(value: 'monospace', child: Text('Monospace')),
               ],
               onChanged: (v) {
                 if (v != null) {
                   ctrl.saveBoostForHost(
                     host,
-                    boost.copyWith(enabled: true, fontFamily: v),
+                    boost.copyWith(
+                      enabled: true,
+                      fontFamily: v,
+                      customCss: _cssCtrl.text,
+                    ),
                   );
                 }
               },
@@ -427,9 +442,13 @@ class _ShieldBoostSheetState extends State<ShieldBoostSheet> {
           min: 80,
           max: 140,
           suffix: '%',
-          onChanged: (v) => ctrl.saveBoostForHost(
+          onChangeEnd: (v) => ctrl.saveBoostForHost(
             host,
-            boost.copyWith(enabled: true, fontScale: v.round()),
+            boost.copyWith(
+              enabled: true,
+              fontScale: v.round(),
+              customCss: _cssCtrl.text,
+            ),
           ),
         ),
         _SliderRow(
@@ -438,9 +457,13 @@ class _ShieldBoostSheetState extends State<ShieldBoostSheet> {
           min: 60,
           max: 130,
           suffix: '%',
-          onChanged: (v) => ctrl.saveBoostForHost(
+          onChangeEnd: (v) => ctrl.saveBoostForHost(
             host,
-            boost.copyWith(enabled: true, brightness: v.round()),
+            boost.copyWith(
+              enabled: true,
+              brightness: v.round(),
+              customCss: _cssCtrl.text,
+            ),
           ),
         ),
         _SliderRow(
@@ -449,9 +472,13 @@ class _ShieldBoostSheetState extends State<ShieldBoostSheet> {
           min: 70,
           max: 140,
           suffix: '%',
-          onChanged: (v) => ctrl.saveBoostForHost(
+          onChangeEnd: (v) => ctrl.saveBoostForHost(
             host,
-            boost.copyWith(enabled: true, contrast: v.round()),
+            boost.copyWith(
+              enabled: true,
+              contrast: v.round(),
+              customCss: _cssCtrl.text,
+            ),
           ),
         ),
         const SizedBox(height: 8),
@@ -466,21 +493,34 @@ class _ShieldBoostSheetState extends State<ShieldBoostSheet> {
         ),
         const SizedBox(height: 10),
         Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            TextButton(
-              onPressed: () {
-                _cssCtrl.clear();
-                ctrl.saveBoostForHost(host, const SiteBoost(enabled: false));
-              },
-              child: const Text('Reset Boost'),
-            ),
-            const Spacer(),
-            FilledButton(
-              onPressed: () => ctrl.saveBoostForHost(
-                host,
-                boost.copyWith(enabled: true, customCss: _cssCtrl.text),
+            Flexible(
+              child: TextButton(
+                onPressed: () {
+                  _cssCtrl.clear();
+                  ctrl.saveBoostForHost(host, const SiteBoost(enabled: false));
+                },
+                child: const Text(
+                  'Reset Boost',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
-              child: const Text('Apply Boost'),
+            ),
+            const SizedBox(width: 8),
+            Flexible(
+              child: FilledButton(
+                onPressed: () => ctrl.saveBoostForHost(
+                  host,
+                  boost.copyWith(enabled: true, customCss: _cssCtrl.text),
+                ),
+                child: const Text(
+                  'Apply Boost',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
             ),
           ],
         ),
@@ -489,14 +529,14 @@ class _ShieldBoostSheetState extends State<ShieldBoostSheet> {
   }
 }
 
-class _SliderRow extends StatelessWidget {
+class _SliderRow extends StatefulWidget {
   const _SliderRow({
     required this.label,
     required this.value,
     required this.min,
     required this.max,
     required this.suffix,
-    required this.onChanged,
+    required this.onChangeEnd,
   });
 
   final String label;
@@ -504,28 +544,40 @@ class _SliderRow extends StatelessWidget {
   final double min;
   final double max;
   final String suffix;
-  final ValueChanged<double> onChanged;
+  final ValueChanged<double> onChangeEnd;
+
+  @override
+  State<_SliderRow> createState() => _SliderRowState();
+}
+
+class _SliderRowState extends State<_SliderRow> {
+  double? _draggingValue;
 
   @override
   Widget build(BuildContext context) {
+    final current = (_draggingValue ?? widget.value).clamp(widget.min, widget.max);
     return Row(
       children: [
         SizedBox(
           width: 78,
-          child: Text(label, style: const TextStyle(fontSize: 12.5)),
+          child: Text(widget.label, style: const TextStyle(fontSize: 12.5)),
         ),
         Expanded(
           child: Slider(
-            value: value.clamp(min, max),
-            min: min,
-            max: max,
-            onChanged: onChanged,
+            value: current,
+            min: widget.min,
+            max: widget.max,
+            onChanged: (v) => setState(() => _draggingValue = v),
+            onChangeEnd: (v) {
+              setState(() => _draggingValue = null);
+              widget.onChangeEnd(v);
+            },
           ),
         ),
         SizedBox(
           width: 40,
           child: Text(
-            '${value.round()}$suffix',
+            '${current.round()}${widget.suffix}',
             textAlign: TextAlign.end,
             style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
           ),

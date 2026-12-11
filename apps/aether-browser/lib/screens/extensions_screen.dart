@@ -190,7 +190,10 @@ class _ExtensionsScreenState extends State<ExtensionsScreen>
                   ),
                 ],
                 const SizedBox(height: 10),
-                Row(
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     FilterChip(
                       selected: ext.allowedInPrivate,
@@ -200,7 +203,6 @@ class _ExtensionsScreenState extends State<ExtensionsScreen>
                       onSelected: (v) =>
                           ctrl.setExtensionPrivateAllowed(ext.id, v),
                     ),
-                    const Spacer(),
                     if (ext.hasAction)
                       TextButton.icon(
                         onPressed: () {
@@ -427,7 +429,7 @@ class _ExtensionsScreenState extends State<ExtensionsScreen>
       ),
       floatingActionButton: FloatingActionButton.extended(
         backgroundColor: scheme.primary,
-        foregroundColor: Colors.white,
+        foregroundColor: scheme.onPrimary,
         onPressed: () => _showUserscriptEditor(context),
         icon: const Icon(Icons.code_rounded),
         label: const Text('New Script / CSS'),
@@ -467,7 +469,7 @@ class _ExtensionsScreenState extends State<ExtensionsScreen>
           ),
         ],
       ),
-    );
+    ).whenComplete(urlCtrl.dispose);
   }
 
   void _showUserscriptEditor(BuildContext context, {UserscriptRule? existing}) {
@@ -545,7 +547,8 @@ class _ExtensionsScreenState extends State<ExtensionsScreen>
                 const SizedBox(height: 10),
                 DropdownButtonFormField<String>(
                   initialValue: runAt,
-                  decoration: const InputDecoration(labelText: 'Injection Timing'),
+                  decoration:
+                      const InputDecoration(labelText: 'Injection Timing'),
                   items: const [
                     DropdownMenuItem(
                       value: 'document_start',
@@ -562,7 +565,8 @@ class _ExtensionsScreenState extends State<ExtensionsScreen>
                 TextField(
                   controller: cssCtrl,
                   maxLines: 4,
-                  style: const TextStyle(fontFamily: 'monospace', fontSize: 12.5),
+                  style:
+                      const TextStyle(fontFamily: 'monospace', fontSize: 12.5),
                   decoration: const InputDecoration(
                     labelText: 'Custom CSS',
                     hintText: 'body { font-family: sans-serif !important; }',
@@ -572,7 +576,8 @@ class _ExtensionsScreenState extends State<ExtensionsScreen>
                 TextField(
                   controller: jsCtrl,
                   maxLines: 5,
-                  style: const TextStyle(fontFamily: 'monospace', fontSize: 12.5),
+                  style:
+                      const TextStyle(fontFamily: 'monospace', fontSize: 12.5),
                   decoration: const InputDecoration(
                     labelText: 'Custom JavaScript',
                     hintText: 'console.log("Hello from Aether!");',
@@ -603,7 +608,13 @@ class _ExtensionsScreenState extends State<ExtensionsScreen>
           ),
         ),
       ),
-    );
+    ).whenComplete(() {
+      nameCtrl.dispose();
+      descCtrl.dispose();
+      matchCtrl.dispose();
+      cssCtrl.dispose();
+      jsCtrl.dispose();
+    });
   }
 }
 

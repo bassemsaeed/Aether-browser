@@ -114,9 +114,21 @@ class BrowserController extends ChangeNotifier {
   bool _bottomBarHidden = false;
   bool _findBarOpen = false;
   bool _isFullScreen = false;
-  bool _engineOverlayHidden = false;
+  int _overlayHideCount = 0;
   bool _zapperActive = false;
   String? _statusBanner;
+
+  // Isolated ValueNotifiers prevent high-frequency progress/theme rebuilds across the whole widget tree
+  final ValueNotifier<({String themeMode, int accent})> themeNotifier =
+      ValueNotifier((themeMode: 'dark', accent: 0xFF8C9EFF));
+  final ValueNotifier<int> progressNotifier = ValueNotifier<int>(0);
+
+  // PiP & YouTube Pro playback state
+  bool _isInPipMode = false;
+  bool _isMediaPlaying = false;
+  String _mediaTitle = '';
+  double _youtubeSpeed = 1.0;
+  bool _youtubeLoop = false;
 
   // Zen Split View state
   String? _splitTabId;
@@ -143,6 +155,11 @@ class BrowserController extends ChangeNotifier {
   bool _disposed = false;
 
   // --- Getters ---
+  bool get isInPipMode => _isInPipMode;
+  bool get isMediaPlaying => _isMediaPlaying;
+  String get mediaTitle => _mediaTitle;
+  double get youtubeSpeed => _youtubeSpeed;
+  bool get youtubeLoop => _youtubeLoop;
   List<BrowserSpace> get spaces => List.unmodifiable(_spaces);
   List<TabFolder> get folders => List.unmodifiable(_folders);
   List<BrowserTab> get allTabs => List.unmodifiable(_tabs);
@@ -167,7 +184,7 @@ class BrowserController extends ChangeNotifier {
   bool get bottomBarHidden => _bottomBarHidden;
   bool get findBarOpen => _findBarOpen;
   bool get isFullScreen => _isFullScreen;
-  bool get engineOverlayHidden => _engineOverlayHidden;
+  bool get engineOverlayHidden => _overlayHideCount > 0;
   bool get zapperActive => _zapperActive;
   String? get statusBanner => _statusBanner;
 
@@ -254,15 +271,29 @@ class BrowserController extends ChangeNotifier {
   }
 
   bool isForceDarkForUrl(String url) {
-    final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
-    if (host.isNotEmpty && _forceDarkSites.containsKey(host)) {
-      return _forceDarkSites[host]!;
+    final cleanHost = hostOf(url);
+    final rawHost = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+    if (cleanHost.isNotEmpty && _forceDarkSites.containsKey(cleanHost)) {
+      return _forceDarkSites[cleanHost]!;
+    }
+    if (rawHost.isNotEmpty && _forceDarkSites.containsKey(rawHost)) {
+      return _forceDarkSites[rawHost]!;
     }
     return _settings.forceDarkGlobal;
   }
 
   SiteBoost boostForHost(String host) =>
       _boosts[host] ?? const SiteBoost(enabled: false);
+
+  int _nextSortOrderForSpace(String spaceId) {
+    int maxOrder = -1;
+    for (final t in _tabs) {
+      if (t.spaceId == spaceId && t.sortOrder > maxOrder) {
+        maxOrder = t.sortOrder;
+      }
+    }
+    return maxOrder + 1;
+  }
 
   String _genId(String prefix) {
     final ts = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
@@ -273,9 +304,25 @@ class BrowserController extends ChangeNotifier {
   // --- Initialization ---
 
   Future<void> init() async {
-    if (_initialized) return;
+    if (_initialized || _disposed) return;
     await _loadFromStorage();
+    if (_disposed) return;
     _ensureDefaults();
+
+    // Reconcile any downloads left in "downloading" state from a prior process kill
+    for (int i = 0; i < _downloads.length; i++) {
+      if (_downloads[i].status == 'downloading') {
+        _downloads[i] = _downloads[i].copyWith(status: 'failed');
+      }
+    }
+
+    // Wake restored active tab immediately so it doesn't display a stale sleeping icon
+    final activeIdx = _tabs.indexWhere((t) => t.id == _activeTabId);
+    if (activeIdx != -1 &&
+        !_tabs[activeIdx].isHomePage &&
+        _tabs[activeIdx].isSleeping) {
+      _tabs[activeIdx] = _tabs[activeIdx].copyWith(isSleeping: false);
+    }
 
     _eventSub = _bridge.events.listen(_handleNativeEvent);
     _sleepTimer = Timer.periodic(
@@ -283,17 +330,29 @@ class BrowserController extends ChangeNotifier {
       (_) => _runAutoSleepSweep(),
     );
 
+    themeNotifier.value = (
+      themeMode: _settings.themeMode,
+      accent: _settings.accentColorValue,
+    );
+
     _initialized = true;
     notifyListeners();
 
     await _syncPrivacyToEngine();
+    await _syncViewportBackgroundColor();
     await _syncCoreExtensionConfig();
+    await _bridge.setMediaOptions(
+      backgroundPlay: _settings.youtubeBackgroundPlay,
+      autoPip: _settings.youtubeAutoPip,
+    );
     await refreshExtensions();
+    if (_disposed) return;
 
     final intentUrl = await _bridge.getInitialIntentUrl();
+    if (_disposed) return;
     if (intentUrl != null && intentUrl.isNotEmpty) {
       await openUrlWithSpaceRouting(intentUrl, activate: true);
-    } else if (!activeTab.isHomePage) {
+    } else if (!activeTab.isHomePage && !isSpaceCurrentlyLocked(activeSpace)) {
       await _attachTabToEngine(activeTab);
     }
   }
@@ -365,18 +424,18 @@ class BrowserController extends ChangeNotifier {
     if (_speedDials.isEmpty) {
       _speedDials = [
         const SpeedDialItem(
-          id: 'sd_ddg',
-          title: 'DuckDuckGo',
-          url: 'https://duckduckgo.com',
-          colorValue: 0xFFDE5833,
-          iconText: 'D',
+          id: 'sd_google',
+          title: 'Google',
+          url: 'https://www.google.com',
+          colorValue: 0xFF4285F4,
+          iconText: 'G',
         ),
         const SpeedDialItem(
-          id: 'sd_wiki',
-          title: 'Wikipedia',
-          url: 'https://en.wikipedia.org',
-          colorValue: 0xFF64748B,
-          iconText: 'W',
+          id: 'sd_yt',
+          title: 'YouTube',
+          url: 'https://m.youtube.com',
+          colorValue: 0xFFEF4444,
+          iconText: 'YT',
         ),
         const SpeedDialItem(
           id: 'sd_gh',
@@ -386,18 +445,18 @@ class BrowserController extends ChangeNotifier {
           iconText: 'GH',
         ),
         const SpeedDialItem(
+          id: 'sd_wiki',
+          title: 'Wikipedia',
+          url: 'https://en.wikipedia.org',
+          colorValue: 0xFF64748B,
+          iconText: 'W',
+        ),
+        const SpeedDialItem(
           id: 'sd_hn',
           title: 'Hacker News',
           url: 'https://news.ycombinator.com',
           colorValue: 0xFFFF6600,
           iconText: 'Y',
-        ),
-        const SpeedDialItem(
-          id: 'sd_yt',
-          title: 'YouTube',
-          url: 'https://m.youtube.com',
-          colorValue: 0xFFEF4444,
-          iconText: 'YT',
         ),
         const SpeedDialItem(
           id: 'sd_amo',
@@ -575,6 +634,7 @@ class BrowserController extends ChangeNotifier {
   // --- Native Engine Events ---
 
   void _handleNativeEvent(Map<String, dynamic> event) {
+    if (_disposed) return;
     final type = event['type'] as String? ?? '';
     final tabId = event['tabId'] as String? ?? '';
 
@@ -612,7 +672,7 @@ class BrowserController extends ChangeNotifier {
         });
         final tab = _findTab(tabId);
         if (tab != null && !tab.isPrivate) {
-          _recordHistory(url, tab.title);
+          _recordHistory(url, tab.title, incrementCount: true);
         }
         break;
 
@@ -622,27 +682,36 @@ class BrowserController extends ChangeNotifier {
         _updateTab(tabId, (t) => t.copyWith(title: title));
         final tab = _findTab(tabId);
         if (tab != null && !tab.isPrivate && !tab.isHomePage) {
-          _recordHistory(tab.url, title);
+          _recordHistory(tab.url, title, incrementCount: false);
         }
         break;
 
       case 'progressChange':
         final progress = (event['progress'] as num?)?.toInt() ?? 0;
-        _updateTab(
-          tabId,
-          (t) => t.copyWith(
-            progress: progress,
-            isLoading: progress > 0 && progress < 100,
-          ),
-        );
+        if (tabId == _activeTabId) {
+          progressNotifier.value = progress;
+        }
         break;
 
       case 'pageStart':
-        _updateTab(tabId, (t) => t.copyWith(isLoading: true, progress: 8));
+        if (tabId == _activeTabId) progressNotifier.value = 12;
+        _updateTab(tabId, (t) => t.copyWith(isLoading: true, progress: 12));
         break;
 
       case 'pageStop':
+        if (tabId == _activeTabId) progressNotifier.value = 100;
         _updateTab(tabId, (t) => t.copyWith(isLoading: false, progress: 100));
+        break;
+
+      case 'pipChanged':
+        _isInPipMode = event['active'] as bool? ?? false;
+        notifyListeners();
+        break;
+
+      case 'mediaState':
+        _isMediaPlaying = event['playing'] as bool? ?? false;
+        _mediaTitle = event['title'] as String? ?? _mediaTitle;
+        notifyListeners();
         break;
 
       case 'navigationState':
@@ -702,10 +771,13 @@ class BrowserController extends ChangeNotifier {
         final url = event['url'] as String? ?? '';
         final faviconUrl = event['faviconUrl'] as String? ?? '';
         final themeColor = event['themeColor'] as String? ?? '';
-        final match = _tabs.where((t) => t.url == url || t.id == _activeTabId);
-        if (match.isNotEmpty) {
+        final exactMatches = _tabs.where((t) => t.url == url).toList();
+        final target = exactMatches.isNotEmpty
+            ? exactMatches.first
+            : _findTab(_activeTabId);
+        if (target != null && !target.isHomePage) {
           _updateTab(
-            match.first.id,
+            target.id,
             (t) => t.copyWith(
               faviconUrl: faviconUrl.isNotEmpty ? faviconUrl : t.faviconUrl,
               themeColorHex: themeColor,
@@ -876,9 +948,15 @@ class BrowserController extends ChangeNotifier {
   }
 
   void setEngineOverlayHidden(bool hidden) {
-    if (_engineOverlayHidden == hidden) return;
-    _engineOverlayHidden = hidden;
-    _bridge.setViewportVisible(!hidden);
+    final prevHidden = _overlayHideCount > 0;
+    if (hidden) {
+      _overlayHideCount += 1;
+    } else if (_overlayHideCount > 0) {
+      _overlayHideCount -= 1;
+    }
+    final nextHidden = _overlayHideCount > 0;
+    if (prevHidden == nextHidden) return;
+    _bridge.setViewportVisible(!nextHidden);
     notifyListeners();
   }
 
@@ -952,7 +1030,9 @@ class BrowserController extends ChangeNotifier {
   }) async {
     final url = resolveInputToUrl(rawInput);
     final routedSpace = matchSpaceRoute(url);
-    if (routedSpace != null && routedSpace.id != _activeSpaceId) {
+    if (routedSpace != null &&
+        routedSpace.id != _activeSpaceId &&
+        !isSpaceCurrentlyLocked(routedSpace)) {
       showBanner('Routed to ${routedSpace.name} space');
       return createTab(
         spaceId: routedSpace.id,
@@ -969,6 +1049,10 @@ class BrowserController extends ChangeNotifier {
         if (s.isLocked) _unlockedSpaceIds.add(s.id);
       }
       _scheduleSpaceRelock();
+      // Attach active tab now that space is unlocked
+      if (!activeTab.isHomePage) {
+        _attachTabToEngine(activeTab);
+      }
       notifyListeners();
       showBanner('Locked spaces unlocked');
       return true;
@@ -979,6 +1063,9 @@ class BrowserController extends ChangeNotifier {
   void lockSpacesNow() {
     _unlockedSpaceIds.clear();
     _spaceRelockTimer?.cancel();
+    if (isSpaceCurrentlyLocked(activeSpace)) {
+      _bridge.deactivatePrimary();
+    }
     notifyListeners();
     showBanner('Locked spaces sealed');
   }
@@ -988,6 +1075,9 @@ class BrowserController extends ChangeNotifier {
     _spaceRelockTimer = Timer(const Duration(minutes: 5), () {
       if (!_disposed && _unlockedSpaceIds.isNotEmpty) {
         _unlockedSpaceIds.clear();
+        if (isSpaceCurrentlyLocked(activeSpace)) {
+          _bridge.deactivatePrimary();
+        }
         notifyListeners();
       }
     });
@@ -997,7 +1087,17 @@ class BrowserController extends ChangeNotifier {
     if (!_spaces.any((s) => s.id == spaceId)) return;
     _activeSpaceId = spaceId;
     _bottomBarHidden = _settings.compactMode;
+    final space = _spaceForId(spaceId);
     final spaceTabs = tabsInSpace(spaceId);
+    if (isSpaceCurrentlyLocked(space)) {
+      if (spaceTabs.isNotEmpty) {
+        _activeTabId = spaceTabs.first.id;
+      }
+      await _bridge.deactivatePrimary();
+      _schedulePersist();
+      notifyListeners();
+      return;
+    }
     if (spaceTabs.isEmpty) {
       await createTab(spaceId: spaceId, activate: true);
     } else {
@@ -1070,14 +1170,27 @@ class BrowserController extends ChangeNotifier {
     if (_spaces.length <= 1) return;
     final toClose =
         _tabs.where((t) => t.spaceId == spaceId && !t.isEssential).toList();
+    if (_splitTabId != null && toClose.any((t) => t.id == _splitTabId)) {
+      await closeSplitView();
+    }
     for (final t in toClose) {
       await _bridge.closeTab(t.id);
     }
     _tabs.removeWhere((t) => t.spaceId == spaceId && !t.isEssential);
     _folders.removeWhere((f) => f.spaceId == spaceId);
     _spaces.removeWhere((s) => s.id == spaceId);
+    _unlockedSpaceIds.remove(spaceId);
+
+    // Reassign any Essential tabs that originated in the deleted space
+    final fallbackSpaceId = _spaces.first.id;
+    for (int i = 0; i < _tabs.length; i++) {
+      if (_tabs[i].spaceId == spaceId && _tabs[i].isEssential) {
+        _tabs[i] = _tabs[i].copyWith(spaceId: fallbackSpaceId);
+      }
+    }
+
     if (_activeSpaceId == spaceId) {
-      await switchSpace(_spaces.first.id);
+      await switchSpace(fallbackSpaceId);
     }
     _schedulePersist();
     notifyListeners();
@@ -1221,14 +1334,18 @@ class BrowserController extends ChangeNotifier {
       isPrivate: space.isPrivate,
       isSleeping: !activate && url != kHomeUrl,
       lastActiveAt: now,
-      sortOrder: _tabs.where((t) => t.spaceId == targetSpaceId).length,
+      sortOrder: _nextSortOrderForSpace(targetSpaceId),
     );
     _tabs.add(tab);
     if (activate) {
       _activeSpaceId = targetSpaceId;
       _activeTabId = tab.id;
       _bottomBarHidden = _settings.compactMode;
-      if (!tab.isHomePage) {
+      _zapperActive = false;
+      progressNotifier.value = tab.isHomePage ? 0 : 10;
+      if (tab.isHomePage) {
+        await _bridge.deactivatePrimary();
+      } else {
         await _attachTabToEngine(tab);
       }
     }
@@ -1265,6 +1382,7 @@ class BrowserController extends ChangeNotifier {
     _activeTabId = tab.id;
     _bottomBarHidden = _settings.compactMode;
     _findBarOpen = false;
+    _zapperActive = false;
     final now = DateTime.now().millisecondsSinceEpoch;
     _updateTab(
       tab.id,
@@ -1272,7 +1390,11 @@ class BrowserController extends ChangeNotifier {
     );
 
     final updated = activeTab;
-    if (!updated.isHomePage) {
+    progressNotifier.value =
+        updated.isHomePage ? 0 : (updated.isLoading ? updated.progress : 100);
+    if (updated.isHomePage) {
+      await _bridge.deactivatePrimary();
+    } else if (!isSpaceCurrentlyLocked(activeSpace)) {
       await _attachTabToEngine(updated);
     }
     _enforceMaxWarmTabs();
@@ -1329,6 +1451,7 @@ class BrowserController extends ChangeNotifier {
         isEssential: next ? t.isEssential : false,
         pinnedUrl: next ? (t.pinnedUrl ?? (t.isHomePage ? null : t.url)) : null,
         clearPinnedUrl: !next,
+        clearFolder: next,
         isSleeping: false,
       ),
     );
@@ -1371,29 +1494,31 @@ class BrowserController extends ChangeNotifier {
     final tab = _findTab(tabId);
     if (tab == null) return;
 
-    if (_splitTabId == tabId) {
-      await closeSplitView();
-    }
-
-    await _bridge.closeTab(tabId);
-    if (!tab.isPrivate && !tab.isHomePage) {
-      _closedTabs.insert(0, tab);
-      if (_closedTabs.length > 30) _closedTabs.removeLast();
-    }
-
-    final spaceId = tab.spaceId;
+    // Remove synchronously FIRST so rapid double-taps can never close the same tab twice.
     _tabs.removeWhere((t) => t.id == tabId);
-
     for (int i = 0; i < _tabs.length; i++) {
       if (_tabs[i].parentTabId == tabId) {
         _tabs[i] = _tabs[i].copyWith(clearParentTab: true);
       }
     }
+    if (!tab.isPrivate && !tab.isHomePage) {
+      _closedTabs.insert(0, tab);
+      if (_closedTabs.length > 30) _closedTabs.removeLast();
+    }
 
+    if (_splitTabId == tabId) {
+      await closeSplitView();
+    }
+
+    await _bridge.closeTab(tabId);
+
+    final fallbackSpaceId = tab.isEssential ? _activeSpaceId : tab.spaceId;
     if (_activeTabId == tabId) {
-      final remaining = tabsInSpace(spaceId);
+      progressNotifier.value = 0;
+      _zapperActive = false;
+      final remaining = tabsInSpace(fallbackSpaceId);
       if (remaining.isEmpty) {
-        await createTab(spaceId: spaceId, activate: true);
+        await createTab(spaceId: fallbackSpaceId, activate: true);
       } else {
         final next = remaining.reduce(
           (a, b) => a.lastActiveAt >= b.lastActiveAt ? a : b,
@@ -1407,6 +1532,7 @@ class BrowserController extends ChangeNotifier {
 
   Future<void> reopenClosedTab(BrowserTab tab) async {
     _closedTabs.removeWhere((t) => t.id == tab.id);
+    notifyListeners();
     final spaceExists = _spaces.any((s) => s.id == tab.spaceId);
     await createTab(
       spaceId: spaceExists ? tab.spaceId : _activeSpaceId,
@@ -1439,14 +1565,26 @@ class BrowserController extends ChangeNotifier {
       tabId,
       (t) => folderId == null
           ? t.copyWith(clearFolder: true)
-          : t.copyWith(folderId: folderId),
+          : t.copyWith(
+              folderId: folderId,
+              // Folders hold unpinned tabs; unpin cleanly when filing into a folder
+              isPinned: false,
+              isEssential: false,
+              clearPinnedUrl: true,
+            ),
     );
   }
 
   Future<void> moveTabToSpace(String tabId, String targetSpaceId) async {
+    if (!_spaces.any((s) => s.id == targetSpaceId)) return;
     final tab = _findTab(tabId);
+    if (tab == null) return;
+    if (tab.spaceId == targetSpaceId && !tab.isEssential) return;
     final targetSpace = _spaceForId(targetSpaceId);
-    if (tab == null || tab.spaceId == targetSpaceId) return;
+
+    if (_splitTabId == tabId) {
+      await closeSplitView();
+    }
 
     // Close session so Gecko re-opens it inside the target Space's Container!
     await _bridge.closeTab(tabId);
@@ -1458,13 +1596,16 @@ class BrowserController extends ChangeNotifier {
         clearFolder: true,
         isEssential: false,
         isPrivate: targetSpace.isPrivate,
+        sortOrder: _nextSortOrderForSpace(targetSpaceId),
       ),
     );
 
     if (_activeTabId == tabId) {
       _activeSpaceId = targetSpaceId;
-      if (!activeTab.isHomePage) {
+      if (!activeTab.isHomePage && !isSpaceCurrentlyLocked(targetSpace)) {
         await _attachTabToEngine(activeTab);
+      } else {
+        await _bridge.deactivatePrimary();
       }
     } else if (tabsInSpace(_activeSpaceId).isEmpty) {
       await createTab(spaceId: _activeSpaceId, activate: true);
@@ -1472,21 +1613,111 @@ class BrowserController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void reorderTabsInSpace(String spaceId, int oldIndex, int newIndex) {
-    final list = tabsInSpace(spaceId);
-    if (oldIndex < 0 ||
-        oldIndex >= list.length ||
-        newIndex < 0 ||
-        newIndex > list.length) {
+  /// Robust ID-based tab repositioning across Essentials, Pinned, Folders, and Ungrouped tabs!
+  /// Automatically aligns section/folder membership with the target tab and re-indexes sortOrder.
+  void reorderTabById(String draggedTabId, String targetTabId) {
+    if (draggedTabId == targetTabId) return;
+    final dragged = _findTab(draggedTabId);
+    final target = _findTab(targetTabId);
+    if (dragged == null || target == null) return;
+
+    // 1. Essentials reordering
+    if (dragged.isEssential && target.isEssential) {
+      final list = essentialTabs;
+      final oldIdx = list.indexWhere((t) => t.id == draggedTabId);
+      final newIdx = list.indexWhere((t) => t.id == targetTabId);
+      if (oldIdx < 0 || newIdx < 0) return;
+      final moved = list.removeAt(oldIdx);
+      list.insert(newIdx, moved);
+      for (int i = 0; i < list.length; i++) {
+        final idx = _tabs.indexWhere((t) => t.id == list[i].id);
+        if (idx >= 0) _tabs[idx] = _tabs[idx].copyWith(sortOrder: i);
+      }
+      _schedulePersist();
+      notifyListeners();
       return;
     }
-    if (newIndex > oldIndex) newIndex -= 1;
+
+    // 2. Same-space reordering (aligning pinned / folder membership with target)
+    final spaceId = target.spaceId;
+    final dIdx = _tabs.indexWhere((t) => t.id == draggedTabId);
+    if (dIdx < 0) return;
+
+    _tabs[dIdx] = _tabs[dIdx].copyWith(
+      spaceId: spaceId,
+      isEssential: false,
+      isPinned: target.isPinned,
+      pinnedUrl: target.isPinned
+          ? (_tabs[dIdx].pinnedUrl ??
+              (_tabs[dIdx].isHomePage ? null : _tabs[dIdx].url))
+          : null,
+      clearPinnedUrl: !target.isPinned,
+      folderId: target.isPinned ? null : target.folderId,
+      clearFolder: target.isPinned || target.folderId == null,
+    );
+
+    final sectionList = _tabs
+        .where((t) =>
+            t.spaceId == spaceId &&
+            !t.isEssential &&
+            t.isPinned == target.isPinned &&
+            (target.isPinned || t.folderId == target.folderId))
+        .toList()
+      ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+
+    final oldIdx = sectionList.indexWhere((t) => t.id == draggedTabId);
+    final newIdx = sectionList.indexWhere((t) => t.id == targetTabId);
+    if (oldIdx < 0 || newIdx < 0) return;
+
+    final moved = sectionList.removeAt(oldIdx);
+    sectionList.insert(newIdx, moved);
+
+    for (int i = 0; i < sectionList.length; i++) {
+      final idx = _tabs.indexWhere((t) => t.id == sectionList[i].id);
+      if (idx >= 0) {
+        _tabs[idx] = _tabs[idx].copyWith(sortOrder: i);
+      }
+    }
+    _schedulePersist();
+    notifyListeners();
+  }
+
+  /// Reorders tabs in a space by index (used by ReorderableListView.builder).
+  /// `newIndex` is the post-removal destination index (Flutter 3.50 `onReorderItem` semantics).
+  void reorderTabsInSpace(
+    String spaceId,
+    int oldIndex,
+    int newIndex, {
+    bool isLegacyPreRemovalIndex = false,
+  }) {
+    final list = tabsInSpace(spaceId);
+    if (oldIndex < 0 || oldIndex >= list.length) return;
+    int targetIdx = isLegacyPreRemovalIndex && newIndex > oldIndex
+        ? newIndex - 1
+        : newIndex;
+    targetIdx = targetIdx.clamp(0, list.length - 1);
+    if (oldIndex == targetIdx) return;
+
     final moved = list.removeAt(oldIndex);
-    list.insert(newIndex, moved);
+    final targetNeighbor = list[targetIdx.clamp(0, list.length - 1)];
+
+    // Match pinned state if dragged across the pinned/unpinned divider so it never snaps back!
+    final alignedMoved = moved.isPinned != targetNeighbor.isPinned
+        ? moved.copyWith(
+            isPinned: targetNeighbor.isPinned,
+            pinnedUrl: targetNeighbor.isPinned
+                ? (moved.pinnedUrl ?? (moved.isHomePage ? null : moved.url))
+                : null,
+            clearPinnedUrl: !targetNeighbor.isPinned,
+            clearFolder: targetNeighbor.isPinned,
+          )
+        : moved;
+
+    list.insert(targetIdx, alignedMoved);
     for (int i = 0; i < list.length; i++) {
       final idx = _tabs.indexWhere((t) => t.id == list[i].id);
       if (idx >= 0) {
-        _tabs[idx] = _tabs[idx].copyWith(sortOrder: i);
+        _tabs[idx] = list[i].copyWith(sortOrder: i);
       }
     }
     _schedulePersist();
@@ -1534,8 +1765,13 @@ class BrowserController extends ChangeNotifier {
     _splitTabId = first;
     final primary = _findTab(_activeTabId);
     final secondary = _findTab(_splitTabId!);
+    if (primary != null && !primary.isEssential) {
+      _activeSpaceId = primary.spaceId;
+    }
     if (primary != null && !primary.isHomePage) {
       await _attachTabToEngine(primary);
+    } else {
+      await _bridge.deactivatePrimary();
     }
     if (secondary != null && !secondary.isHomePage) {
       final sp = _spaceForId(secondary.spaceId);
@@ -1546,6 +1782,9 @@ class BrowserController extends ChangeNotifier {
         desktopMode: secondary.isDesktopMode,
         contextId: sp.containerContextId,
       );
+    } else {
+      await _bridge.detachSplit();
+      _splitTabId = first;
     }
     notifyListeners();
   }
@@ -1600,7 +1839,7 @@ class BrowserController extends ChangeNotifier {
       isPrivate: activeSpace.isPrivate,
       isSleeping: false,
       lastActiveAt: now,
-      sortOrder: _tabs.where((t) => t.spaceId == _activeSpaceId).length,
+      sortOrder: _nextSortOrderForSpace(_activeSpaceId),
     );
     _tabs.add(tab);
     _activeTabId = tab.id;
@@ -1629,8 +1868,9 @@ class BrowserController extends ChangeNotifier {
         tab.isSleeping) {
       return;
     }
-    await _bridge.sleepTab(tabId);
+    // Mark sleeping synchronously BEFORE awaiting bridge so rapid _enforceMaxWarmTabs calls never over-sleep
     _updateTab(tabId, (t) => t.copyWith(isSleeping: true, isLoading: false));
+    await _bridge.sleepTab(tabId);
   }
 
   Future<int> sleepInactiveTabs() async {
@@ -1695,6 +1935,32 @@ class BrowserController extends ChangeNotifier {
   }
 
   // --- Navigation & Zen Floating Command/URL Bar ---
+
+  bool _isLikelyUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || trimmed == kHomeUrl || trimmed == 'about:blank') {
+      return true;
+    }
+    final lower = trimmed.toLowerCase();
+    if (lower.startsWith('http://') ||
+        lower.startsWith('https://') ||
+        lower.startsWith('about:') ||
+        lower.startsWith('moz-extension:') ||
+        lower.startsWith('file://')) {
+      return true;
+    }
+    if (!trimmed.contains(' ')) {
+      if (lower.startsWith('localhost') ||
+          RegExp(r'^\d{1,3}(\.\d{1,3}){3}(:\d+)?(/.*)?$').hasMatch(trimmed)) {
+        return true;
+      }
+      if (RegExp(r'^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+([/:?#].*)?$')
+          .hasMatch(trimmed)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   String resolveInputToUrl(String raw) {
     final trimmed = raw.trim();
@@ -1777,7 +2043,7 @@ class BrowserController extends ChangeNotifier {
     }
 
     final resolved = resolveInputToUrl(query);
-    final isUrl = !resolved.contains('?q=') && !resolved.contains('query=');
+    final isUrl = _isLikelyUrl(query);
     results.add(OmniboxSuggestion(
       type: isUrl ? 'url' : 'search',
       title: isUrl ? resolved : 'Search "${query.trim()}"',
@@ -1846,7 +2112,9 @@ class BrowserController extends ChangeNotifier {
     // Check Zen Space Routing rules when navigating from Home page
     if (activeTab.isHomePage && !activeSpace.isPrivate && url != kHomeUrl) {
       final routed = matchSpaceRoute(url);
-      if (routed != null && routed.id != _activeSpaceId) {
+      if (routed != null &&
+          routed.id != _activeSpaceId &&
+          !isSpaceCurrentlyLocked(routed)) {
         showBanner('Routed to ${routed.name} space');
         await createTab(spaceId: routed.id, url: url, activate: true);
         return;
@@ -1857,6 +2125,8 @@ class BrowserController extends ChangeNotifier {
     _bottomBarHidden = _settings.compactMode;
 
     if (url == kHomeUrl) {
+      progressNotifier.value = 0;
+      _zapperActive = false;
       _updateTab(
         tab.id,
         (t) => t.copyWith(
@@ -1867,10 +2137,13 @@ class BrowserController extends ChangeNotifier {
           isReaderMode: false,
         ),
       );
+      await _bridge.deactivatePrimary();
       return;
     }
 
     final wasHome = tab.isHomePage || tab.isSleeping;
+    progressNotifier.value = 10;
+    _zapperActive = false;
     _updateTab(
       tab.id,
       (t) => t.copyWith(
@@ -1894,10 +2167,42 @@ class BrowserController extends ChangeNotifier {
         contextId:
             tab.isEssential ? 'aether_essentials' : space.containerContextId,
         loadIfNew: true,
+        forceLoad: true,
       );
     } else {
       await _bridge.loadUrl(tabId: tab.id, url: url);
     }
+  }
+
+  Future<void> selectSearchEngine(String engineId) async {
+    await updateSettings(_settings.copyWith(searchEngineId: engineId));
+    showBanner('Search engine: ${_settings.activeSearchEngine.name}');
+  }
+
+  Future<void> enterPipMode() async {
+    final ok = await _bridge.enterPip();
+    if (!ok) {
+      showBanner('Play a video first to pop out PiP');
+    }
+  }
+
+  Future<void> cycleYoutubeSpeed() async {
+    const speeds = [1.0, 1.25, 1.5, 1.75, 2.0, 0.75];
+    final idx = speeds.indexOf(_youtubeSpeed);
+    _youtubeSpeed = speeds[(idx + 1) % speeds.length];
+    await _bridge.youtubeCmd('setSpeed', value: _youtubeSpeed);
+    final label = _youtubeSpeed == _youtubeSpeed.roundToDouble()
+        ? '${_youtubeSpeed.toInt()}x'
+        : '${_youtubeSpeed}x';
+    showBanner('Playback speed $label');
+    notifyListeners();
+  }
+
+  Future<void> toggleYoutubeLoop() async {
+    _youtubeLoop = !_youtubeLoop;
+    await _bridge.youtubeCmd('setLoop', value: _youtubeLoop);
+    showBanner(_youtubeLoop ? 'Video loop ON' : 'Video loop OFF');
+    notifyListeners();
   }
 
   Future<void> goBack() async {
@@ -1950,6 +2255,12 @@ class BrowserController extends ChangeNotifier {
   Future<void> toggleAdBlockerForSite(String url) async {
     final h = hostOf(url);
     if (h.isEmpty) return;
+    if (!_settings.adBlockEnabled) {
+      _allowlistedHosts.remove(h);
+      await updateSettings(_settings.copyWith(adBlockEnabled: true));
+      showBanner('Shield ON for $h');
+      return;
+    }
     if (_allowlistedHosts.contains(h)) {
       _allowlistedHosts.remove(h);
       showBanner('Shield ON for $h');
@@ -1989,7 +2300,7 @@ class BrowserController extends ChangeNotifier {
   }
 
   Future<void> toggleForceDarkForCurrentSite() async {
-    final host = Uri.tryParse(activeTab.url)?.host.toLowerCase() ?? '';
+    final host = hostOf(activeTab.url);
     if (host.isEmpty) {
       await updateSettings(
         _settings.copyWith(forceDarkGlobal: !_settings.forceDarkGlobal),
@@ -2061,7 +2372,11 @@ class BrowserController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void _recordHistory(String url, String title) {
+  void _recordHistory(
+    String url,
+    String title, {
+    bool incrementCount = true,
+  }) {
     if (url.isEmpty || url == kHomeUrl || url == 'about:blank') return;
     final now = DateTime.now().millisecondsSinceEpoch;
     final idx = _history.indexWhere((h) => h.url == url);
@@ -2072,10 +2387,11 @@ class BrowserController extends ChangeNotifier {
         existing.copyWith(
           title: title.isNotEmpty ? title : existing.title,
           visitedAt: now,
-          visitCount: existing.visitCount + 1,
+          visitCount:
+              incrementCount ? existing.visitCount + 1 : existing.visitCount,
         ),
       );
-    } else {
+    } else if (incrementCount) {
       _history.insert(
         0,
         HistoryEntry(
@@ -2240,27 +2556,58 @@ class BrowserController extends ChangeNotifier {
   // --- Settings & Privacy ---
 
   Future<void> updateSettings(BrowserSettings next) async {
+    final themeChanged = next.themeMode != _settings.themeMode ||
+        next.accentColorValue != _settings.accentColorValue;
     final privacyChanged = next.etpLevel != _settings.etpLevel ||
         next.httpsOnly != _settings.httpsOnly ||
         next.themeMode != _settings.themeMode;
     final coreExtChanged = next.adBlockEnabled != _settings.adBlockEnabled ||
         next.forceDarkGlobal != _settings.forceDarkGlobal ||
-        next.cosmeticAdBlock != _settings.cosmeticAdBlock;
+        next.cosmeticAdBlock != _settings.cosmeticAdBlock ||
+        next.youtubeAppMode != _settings.youtubeAppMode ||
+        next.youtubeBackgroundPlay != _settings.youtubeBackgroundPlay;
+    final mediaChanged =
+        next.youtubeBackgroundPlay != _settings.youtubeBackgroundPlay ||
+            next.youtubeAutoPip != _settings.youtubeAutoPip;
 
     _settings = next;
+    if (themeChanged) {
+      themeNotifier.value = (
+        themeMode: next.themeMode,
+        accent: next.accentColorValue,
+      );
+    }
     _schedulePersist();
     notifyListeners();
 
     if (privacyChanged) await _syncPrivacyToEngine();
+    if (themeChanged) await _syncViewportBackgroundColor();
     if (coreExtChanged) await _syncCoreExtensionConfig();
+    if (mediaChanged) {
+      await _bridge.setMediaOptions(
+        backgroundPlay: next.youtubeBackgroundPlay,
+        autoPip: next.youtubeAutoPip,
+      );
+    }
     _enforceMaxWarmTabs();
+  }
+
+  Future<void> _syncViewportBackgroundColor() async {
+    final platformBrightness = PlatformDispatcher.instance.platformBrightness;
+    final color = switch (_settings.themeMode) {
+      'light' => 0xFFF4F6FB,
+      'oled' => 0xFF000000,
+      'dark' => 0xFF0B0D13,
+      _ => platformBrightness == Brightness.dark ? 0xFF0B0D13 : 0xFFF4F6FB,
+    };
+    await _bridge.setViewportBackgroundColor(color);
   }
 
   Future<void> _syncPrivacyToEngine() async {
     await _bridge.updatePrivacySettings(
       etpLevel: _settings.etpLevel,
       httpsOnly: _settings.httpsOnly,
-      darkPreferred: _settings.themeMode != 'light',
+      colorScheme: _settings.themeMode,
     );
   }
 
@@ -2275,6 +2622,8 @@ class BrowserController extends ChangeNotifier {
       zappedSelectors: _zappedSelectors,
       boosts: _boosts,
       userscripts: _userscripts,
+      youtubeAppMode: _settings.youtubeAppMode,
+      youtubeBackgroundPlay: _settings.youtubeBackgroundPlay,
     );
   }
 
@@ -2298,12 +2647,18 @@ class BrowserController extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (_persistTimer?.isActive == true) {
+      _persistTimer?.cancel();
+      _saveToStorage();
+    }
     _disposed = true;
     _eventSub?.cancel();
     _persistTimer?.cancel();
     _sleepTimer?.cancel();
     _bannerTimer?.cancel();
     _spaceRelockTimer?.cancel();
+    themeNotifier.dispose();
+    progressNotifier.dispose();
     super.dispose();
   }
 }

@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "Aether Shield & Zen Core",
-  "version": "2.0.0",
-  "description": "Built-in uBlock-class network & cosmetic ad blocker, Element Zapper, Zen Boosts, Smart Force Dark, Reader Mode, and Userscripts.",
+  "version": "2.2.0",
+  "description": "Built-in uBlock-class network & cosmetic ad blocker, YouTube Native App Mode (PiP + Background Play), Element Zapper, Zen Boosts, Smart Force Dark, Reader Mode, and Userscripts.",
   "browser_specific_settings": {
     "gecko": {
       "id": "aether-core@aether.browser",
@@ -24,6 +24,12 @@
     {
       "matches": ["<all_urls>"],
       "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": ["*://*.youtube.com/*", "*://m.youtube.com/*", "*://youtube.com/*"],
+      "js": ["youtube_enhance.js"],
       "run_at": "document_start",
       "all_frames": false
     }

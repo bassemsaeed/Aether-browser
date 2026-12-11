@@ -1,8 +1,10 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import '../state/browser_controller.dart';
+import '../theme/aether_theme.dart';
 import '../widgets/bottom_bar.dart';
 import '../widgets/gecko_viewport.dart';
+import '../widgets/glass_surface.dart';
 import '../widgets/shield_boost_sheet.dart';
 import '../widgets/zen_sidebar_drawer.dart';
 import 'extensions_screen.dart';
@@ -163,8 +165,24 @@ class _BrowserShellState extends State<BrowserShell> {
         }
 
         final tab = ctrl.activeTab;
-        final bg = Theme.of(context).scaffoldBackgroundColor;
-        final showWebSurface = !tab.isHomePage && !_omniboxOpen;
+        final theme = Theme.of(context);
+        final bg = theme.scaffoldBackgroundColor;
+        final spaceLocked = ctrl.isSpaceCurrentlyLocked(ctrl.activeSpace);
+
+        // Pure Android Picture-in-Picture mode: crisp video-only surface with zero chrome
+        if (ctrl.isInPipMode) {
+          return const Scaffold(
+            backgroundColor: Colors.black,
+            body: RepaintBoundary(
+              child: GeckoViewport(
+                slot: 'primary',
+                backgroundColor: Colors.black,
+              ),
+            ),
+          );
+        }
+
+        final showWebSurface = !tab.isHomePage && !_omniboxOpen && !spaceLocked;
         final sidebar = ZenSidebarDrawer(
           controller: ctrl,
           onOpenExtensions: _openExtensions,
@@ -175,181 +193,194 @@ class _BrowserShellState extends State<BrowserShell> {
 
         final hideBar = _omniboxOpen ||
             ctrl.isFullScreen ||
-            ctrl.bottomBarHidden ||
-            ctrl.settings.compactMode;
+            spaceLocked ||
+            (!tab.isHomePage &&
+                (ctrl.bottomBarHidden || ctrl.settings.compactMode));
 
-        return PopScope(
-          canPop: false,
-          onPopInvokedWithResult: (didPop, _) async {
-            if (didPop) return;
-            if (ctrl.isGlanceOpen) {
-              await ctrl.closeGlance();
-              return;
-            }
-            if (_omniboxOpen) {
-              _closeOmnibox();
-              return;
-            }
-            if (ctrl.findBarOpen) {
-              ctrl.toggleFindBar(false);
-              return;
-            }
-            if (!tab.isHomePage && tab.canGoBack) {
-              await ctrl.goBack();
-              return;
-            }
-            if (!tab.isHomePage) {
-              await ctrl.navigateCurrentTab('aether://home');
-              return;
-            }
-            await SystemNavigator.pop();
-          },
-          child: Scaffold(
-            key: _scaffoldKey,
-            resizeToAvoidBottomInset: true,
-            drawer: ctrl.settings.sidebarOnRight ? null : sidebar,
-            endDrawer: ctrl.settings.sidebarOnRight ? sidebar : null,
-            drawerEdgeDragWidth: 28,
-            onDrawerChanged: (open) => ctrl.setEngineOverlayHidden(open),
-            onEndDrawerChanged: (open) => ctrl.setEngineOverlayHidden(open),
-            body: Column(
-              children: [
-                if (ctrl.findBarOpen && !tab.isHomePage)
-                  _buildFindBar(context, ctrl),
+        return AnnotatedRegion<SystemUiOverlayStyle>(
+          value: AetherTheme.overlayStyle(theme.brightness),
+          child: PopScope(
+            canPop: false,
+            onPopInvokedWithResult: (didPop, _) async {
+              if (didPop) return;
+              if (ctrl.isGlanceOpen) {
+                await ctrl.closeGlance();
+                return;
+              }
+              if (_omniboxOpen) {
+                _closeOmnibox();
+                return;
+              }
+              if (ctrl.findBarOpen) {
+                ctrl.toggleFindBar(false);
+                return;
+              }
+              if (!spaceLocked && !tab.isHomePage && tab.canGoBack) {
+                await ctrl.goBack();
+                return;
+              }
+              if (!spaceLocked && !tab.isHomePage) {
+                await ctrl.navigateCurrentTab('aether://home');
+                return;
+              }
+              await SystemNavigator.pop();
+            },
+            child: Scaffold(
+              key: _scaffoldKey,
+              resizeToAvoidBottomInset: true,
+              drawer: ctrl.settings.sidebarOnRight ? null : sidebar,
+              endDrawer: ctrl.settings.sidebarOnRight ? sidebar : null,
+              drawerEdgeDragWidth: 32,
+              onDrawerChanged: (open) => ctrl.setEngineOverlayHidden(open),
+              onEndDrawerChanged: (open) => ctrl.setEngineOverlayHidden(open),
+              body: Column(
+                children: [
+                  if (ctrl.findBarOpen && !tab.isHomePage && !spaceLocked)
+                    _buildFindBar(context, ctrl),
 
-                Expanded(
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      // Primary Viewport or True Zen Split View
-                      if (ctrl.isSplitViewActive)
-                        _buildSplitViewWorkspace(context, ctrl, bg)
-                      else
-                        Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            Offstage(
-                              offstage:
-                                  !showWebSurface || ctrl.engineOverlayHidden,
-                              child: GeckoViewport(
-                                slot: 'primary',
-                                backgroundColor: bg,
-                              ),
-                            ),
-                            if (tab.isHomePage)
-                              NewTabPage(
-                                controller: ctrl,
-                                onOpenOmnibox: _openOmnibox,
-                                onOpenExtensions: _openExtensions,
-                                onOpenLibrary: () => _openLibrary(initialTab: 0),
-                                onOpenSidebar: _openZenSidebar,
-                              ),
-                          ],
-                        ),
-
-                      // Zen Floating Bottom Capsule Bar (floats cleanly over content)
-                      if (!hideBar)
-                        Positioned(
-                          left: 0,
-                          right: 0,
-                          bottom: 0,
-                          child: AetherBottomBar(
-                            controller: ctrl,
-                            onOpenOmnibox: _openOmnibox,
-                            onOpenSidebar: _openZenSidebar,
-                            onOpenShieldSheet: () => _showShieldSheet(context),
-                            onOpenMenuSheet: () => _showMenuSheet(context),
-                          ),
-                        ),
-
-                      // Compact Mode / Auto-hidden whisper-thin Zen Reveal Pill
-                      if (hideBar &&
-                          !_omniboxOpen &&
-                          !ctrl.isFullScreen &&
-                          !ctrl.isGlanceOpen)
-                        Positioned(
-                          left: 0,
-                          right: 0,
-                          bottom: MediaQuery.of(context).padding.bottom + 8,
-                          child: Center(
-                            child: GestureDetector(
-                              onTap: () {
-                                if (ctrl.settings.compactMode) {
-                                  _openZenSidebar();
-                                } else {
-                                  ctrl.setBottomBarHidden(false);
-                                }
-                              },
-                              onLongPress: () => ctrl.toggleCompactMode(),
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 16,
-                                  vertical: 6,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: Theme.of(context)
-                                      .colorScheme
-                                      .surface
-                                      .withValues(alpha: 0.78),
-                                  borderRadius: BorderRadius.circular(20),
-                                  border: Border.all(
-                                    color: Color(ctrl.activeSpace.colorValue)
-                                        .withValues(alpha: 0.5),
+                  Expanded(
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        // Primary Viewport, Locked Space Shield, or True Zen Split View
+                        if (spaceLocked)
+                          _buildLockedWorkspaceScreen(context, ctrl)
+                        else if (ctrl.isSplitViewActive)
+                          _buildSplitViewWorkspace(context, ctrl, bg)
+                        else
+                          Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              // SafeArea keeps web pages cleanly below Android status bar
+                              Offstage(
+                                offstage:
+                                    !showWebSurface || ctrl.engineOverlayHidden,
+                                child: SafeArea(
+                                  top: !ctrl.isFullScreen && !ctrl.findBarOpen,
+                                  bottom: false,
+                                  child: RepaintBoundary(
+                                    child: GeckoViewport(
+                                      slot: 'primary',
+                                      backgroundColor: bg,
+                                    ),
                                   ),
                                 ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Container(
-                                      width: 6,
-                                      height: 6,
-                                      decoration: BoxDecoration(
-                                        color: Color(ctrl.activeSpace.colorValue),
-                                        shape: BoxShape.circle,
+                              ),
+                              if (tab.isHomePage)
+                                NewTabPage(
+                                  controller: ctrl,
+                                  onOpenOmnibox: _openOmnibox,
+                                  onOpenExtensions: _openExtensions,
+                                  onOpenLibrary: () =>
+                                      _openLibrary(initialTab: 0),
+                                  onOpenSidebar: _openZenSidebar,
+                                ),
+                            ],
+                          ),
+
+                        // Subtle Mid-Screen Zen Sidebar Pull Handle (avoids Android edge-back conflict)
+                        if (!_omniboxOpen &&
+                            !ctrl.isFullScreen &&
+                            !ctrl.isGlanceOpen)
+                          _buildSidebarPullHandle(context, ctrl),
+
+                        // Zen Frosted Glass Bottom Capsule Bar (or YouTube Native Pro Bar)
+                        if (!hideBar)
+                          Positioned(
+                            left: 0,
+                            right: 0,
+                            bottom: 0,
+                            child: AetherBottomBar(
+                              controller: ctrl,
+                              onOpenOmnibox: _openOmnibox,
+                              onOpenSidebar: _openZenSidebar,
+                              onOpenShieldSheet: () =>
+                                  _showShieldSheet(context),
+                              onOpenMenuSheet: () => _showMenuSheet(context),
+                            ),
+                          ),
+
+                        // Compact Mode / Auto-hidden Frosted Glass Reveal Pill
+                        if (hideBar &&
+                            !spaceLocked &&
+                            !_omniboxOpen &&
+                            !ctrl.isFullScreen &&
+                            !ctrl.isGlanceOpen)
+                          Positioned(
+                            left: 0,
+                            right: 0,
+                            bottom: MediaQuery.of(context).padding.bottom + 10,
+                            child: Center(
+                              child: GestureDetector(
+                                onTap: () {
+                                  if (ctrl.settings.compactMode) {
+                                    _openZenSidebar();
+                                  } else {
+                                    ctrl.setBottomBarHidden(false);
+                                  }
+                                },
+                                onLongPress: () => ctrl.toggleCompactMode(),
+                                child: GlassSurface(
+                                  borderRadius: BorderRadius.circular(20),
+                                  blurSigma: 18,
+                                  borderColor:
+                                      Color(ctrl.activeSpace.colorValue)
+                                          .withValues(alpha: 0.45),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 15,
+                                    vertical: 7,
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Container(
+                                        width: 6,
+                                        height: 6,
+                                        decoration: BoxDecoration(
+                                          color: Color(
+                                              ctrl.activeSpace.colorValue),
+                                          shape: BoxShape.circle,
+                                        ),
                                       ),
-                                    ),
-                                    const SizedBox(width: 7),
-                                    Text(
-                                      tab.displayHost,
-                                      style: const TextStyle(
-                                        fontSize: 11.5,
-                                        fontWeight: FontWeight.w600,
+                                      const SizedBox(width: 7),
+                                      Text(
+                                        tab.displayHost,
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: theme.colorScheme.onSurface,
+                                        ),
                                       ),
-                                    ),
-                                  ],
+                                    ],
+                                  ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
 
-                      // Zen Glance Floating Preview Modal
-                      if (ctrl.isGlanceOpen)
-                        _buildZenGlanceModal(context, ctrl, bg),
+                        // Zen Glance Floating Preview Modal
+                        if (ctrl.isGlanceOpen)
+                          _buildZenGlanceModal(context, ctrl, bg),
 
-                      // Zen Floating Spotlight / Command URL Bar
-                      if (_omniboxOpen)
-                        OmniboxOverlay(
-                          controller: ctrl,
-                          onClose: _closeOmnibox,
-                          onCommand: _handleSlashCommand,
-                        ),
+                        // Zen Floating Spotlight / Command URL Bar
+                        if (_omniboxOpen)
+                          OmniboxOverlay(
+                            controller: ctrl,
+                            onClose: _closeOmnibox,
+                            onCommand: _handleSlashCommand,
+                          ),
 
-                      // Transient Calm Status Pill
-                      if (ctrl.statusBanner != null)
-                        Positioned(
-                          top: MediaQuery.of(context).padding.top + 10,
-                          left: 20,
-                          right: 20,
-                          child: IgnorePointer(
-                            child: Center(
-                              child: Material(
-                                elevation: 6,
-                                borderRadius: BorderRadius.circular(24),
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .inverseSurface,
-                                child: Padding(
+                        // Transient Frosted Glass Status Pill
+                        if (ctrl.statusBanner != null)
+                          Positioned(
+                            top: MediaQuery.of(context).padding.top + 10,
+                            left: 20,
+                            right: 20,
+                            child: IgnorePointer(
+                              child: Center(
+                                child: GlassSurface(
+                                  borderRadius: BorderRadius.circular(24),
+                                  blurSigma: 18,
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 16,
                                     vertical: 9,
@@ -359,24 +390,143 @@ class _BrowserShellState extends State<BrowserShell> {
                                     style: TextStyle(
                                       fontSize: 12.5,
                                       fontWeight: FontWeight.w600,
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .onInverseSurface,
+                                      color: theme.colorScheme.onSurface,
                                     ),
                                   ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
-                    ],
+                      ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         );
       },
+    );
+  }
+
+  Widget _buildLockedWorkspaceScreen(
+    BuildContext context,
+    BrowserController ctrl,
+  ) {
+    final space = ctrl.activeSpace;
+    final spaceColor = Color(space.colorValue);
+    final theme = Theme.of(context);
+    return Container(
+      decoration: BoxDecoration(
+        gradient: AetherTheme.workspaceGradient(
+          space,
+          theme.brightness,
+          oled: ctrl.settings.themeMode == 'oled',
+        ),
+      ),
+      child: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(28),
+          child: GlassSurface(
+            borderRadius: BorderRadius.circular(26),
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 58,
+                  height: 58,
+                  decoration: BoxDecoration(
+                    color: spaceColor.withValues(alpha: 0.18),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(Icons.lock_rounded, color: spaceColor, size: 28),
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  '${space.name} is Locked',
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'Open the Zen Sidebar to enter your PIN or switch workspaces.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 18),
+                FilledButton.icon(
+                  onPressed: _openZenSidebar,
+                  icon: const Icon(Icons.lock_open_rounded, size: 18),
+                  label: const Text('Unlock Space'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // --- Mid-Screen Zen Sidebar Pull Handle (conflict-free with Android edge-back) ---
+
+  Widget _buildSidebarPullHandle(
+    BuildContext context,
+    BrowserController ctrl,
+  ) {
+    final onRight = ctrl.settings.sidebarOnRight;
+    final spaceColor = Color(ctrl.activeSpace.colorValue);
+    final scheme = Theme.of(context).colorScheme;
+
+    return Positioned(
+      left: onRight ? null : 0,
+      right: onRight ? 0 : null,
+      top: 0,
+      bottom: 110,
+      child: Center(
+        child: GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onTap: () {
+            HapticFeedback.selectionClick();
+            _openZenSidebar();
+          },
+          onHorizontalDragEnd: (details) {
+            final v = details.primaryVelocity ?? 0;
+            if ((!onRight && v > 140) || (onRight && v < -140)) {
+              HapticFeedback.selectionClick();
+              _openZenSidebar();
+            }
+          },
+          child: SizedBox(
+            width: 24,
+            height: 76,
+            child: Align(
+              alignment: onRight ? Alignment.centerRight : Alignment.centerLeft,
+              child: Container(
+                width: 4.5,
+                height: 44,
+                margin: EdgeInsets.only(
+                  left: onRight ? 0 : 2.5,
+                  right: onRight ? 2.5 : 0,
+                ),
+                decoration: BoxDecoration(
+                  color: spaceColor.withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: scheme.surface.withValues(alpha: 0.35),
+                    width: 0.5,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -787,6 +937,15 @@ class _BrowserShellState extends State<BrowserShell> {
                     },
                   ),
                   if (!tab.isHomePage) ...[
+                    if (ctrl.isMediaPlaying || tab.isYouTube)
+                      _MenuChip(
+                        icon: Icons.picture_in_picture_alt_rounded,
+                        label: 'PiP Video',
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          ctrl.enterPipMode();
+                        },
+                      ),
                     _MenuChip(
                       icon: Icons.star_border_rounded,
                       label: tab.isEssential
@@ -867,10 +1026,10 @@ class _BrowserShellState extends State<BrowserShell> {
             if (candidates.isEmpty)
               ListTile(
                 leading: const Icon(Icons.public_rounded),
-                title: const Text('Open DuckDuckGo in Split Pane'),
+                title: const Text('Open Google in Split Pane'),
                 onTap: () {
                   Navigator.pop(ctx);
-                  ctrl.openUrlInSplitView('https://duckduckgo.com');
+                  ctrl.openUrlInSplitView('https://www.google.com');
                 },
               )
             else
@@ -971,6 +1130,23 @@ class _BrowserShellState extends State<BrowserShell> {
                     child: Text(prompt.choices[i]),
                   ),
                 ),
+              const Divider(height: 8),
+              SimpleDialogOption(
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  ctrl.respondJsPrompt(confirmed: false);
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Text(
+                    'Cancel',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ),
             ],
           );
         }
@@ -1009,7 +1185,10 @@ class _BrowserShellState extends State<BrowserShell> {
           ],
         );
       },
-    ).whenComplete(() => ctrl.setEngineOverlayHidden(false));
+    ).whenComplete(() {
+      inputCtrl.dispose();
+      ctrl.setEngineOverlayHidden(false);
+    });
   }
 
   void _showPageContextMenu(PageContextMenuEvent event) {

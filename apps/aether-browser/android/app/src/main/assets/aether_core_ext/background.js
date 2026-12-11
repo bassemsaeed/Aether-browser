@@ -175,7 +175,9 @@ function buildContentConfig() {
     forceDarkSites: config.forceDarkSites,
     zappedSelectors: config.zappedSelectors,
     boosts: config.boosts,
-    userscripts: config.userscripts
+    userscripts: config.userscripts,
+    youtubeAppMode: config.youtubeAppMode !== false,
+    youtubeBackgroundPlay: config.youtubeBackgroundPlay !== false
   };
 }
 
@@ -210,6 +212,12 @@ function handleNativeMessage(message) {
       }
       if (typeof message.cosmeticAdBlock === 'boolean') {
         config.cosmeticAdBlock = message.cosmeticAdBlock;
+      }
+      if (typeof message.youtubeAppMode === 'boolean') {
+        config.youtubeAppMode = message.youtubeAppMode;
+      }
+      if (typeof message.youtubeBackgroundPlay === 'boolean') {
+        config.youtubeBackgroundPlay = message.youtubeBackgroundPlay;
       }
       if (Array.isArray(message.allowlistedHosts)) {
         config.allowlistedHosts = message.allowlistedHosts;
@@ -246,6 +254,19 @@ function handleNativeMessage(message) {
 
     case 'toggleZapper':
       sendToActiveTab({ type: 'toggleZapper' });
+      break;
+
+    case 'pipMode':
+      sendToActiveTab({ type: 'pipMode', active: Boolean(message.active) });
+      break;
+
+    case 'youtubeCmd':
+      sendToActiveTab({
+        type: 'youtubeCmd',
+        cmd: message.cmd,
+        value: message.value,
+        seconds: message.seconds
+      });
       break;
 
     case 'evalJs':

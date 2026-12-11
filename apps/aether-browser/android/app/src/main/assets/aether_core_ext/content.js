@@ -53,6 +53,7 @@
     }
     const escaped = trimmed
       .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+      .replace(/\\\*\\\./g, '(?:[^/]+\\.)?')
       .replace(/\*/g, '.*');
     try {
       return new RegExp('^' + escaped + '$', 'i').test(url);
@@ -86,10 +87,11 @@
 
   function applyForceDark() {
     const rawHost = (location.hostname || '').toLowerCase();
+    const cleanHost = rawHost.replace(/^www\./, '');
     const map = currentConfig.forceDarkSites || {};
-    const siteOverride = Object.prototype.hasOwnProperty.call(map, rawHost)
-      ? map[rawHost]
-      : null;
+    const siteOverride = Object.prototype.hasOwnProperty.call(map, cleanHost)
+      ? map[cleanHost]
+      : (Object.prototype.hasOwnProperty.call(map, rawHost) ? map[rawHost] : null);
     const enabled = siteOverride !== null ? Boolean(siteOverride) : Boolean(currentConfig.forceDarkGlobal);
 
     let styleEl = document.getElementById('aether-force-dark-style');
@@ -104,18 +106,17 @@
       styleEl = document.createElement('style');
       styleEl.id = 'aether-force-dark-style';
       styleEl.textContent = `
-        html[data-aether-dark="1"] {
+        html[data-aether-dark="1"]:not([data-aether-reader="1"]) {
           filter: invert(0.92) hue-rotate(180deg) !important;
           background-color: #101216 !important;
         }
-        html[data-aether-dark="1"] img,
-        html[data-aether-dark="1"] picture,
-        html[data-aether-dark="1"] video,
-        html[data-aether-dark="1"] canvas,
-        html[data-aether-dark="1"] iframe,
-        html[data-aether-dark="1"] [style*="background-image"],
-        html[data-aether-dark="1"] #aether-reader-overlay,
-        html[data-aether-dark="1"] #aether-zapper-bar {
+        html[data-aether-dark="1"]:not([data-aether-reader="1"]) img,
+        html[data-aether-dark="1"]:not([data-aether-reader="1"]) picture,
+        html[data-aether-dark="1"]:not([data-aether-reader="1"]) video,
+        html[data-aether-dark="1"]:not([data-aether-reader="1"]) canvas,
+        html[data-aether-dark="1"]:not([data-aether-reader="1"]) iframe,
+        html[data-aether-dark="1"]:not([data-aether-reader="1"]) [style*="background-image"],
+        html[data-aether-dark="1"]:not([data-aether-reader="1"]) #aether-zapper-bar {
           filter: invert(1) hue-rotate(180deg) !important;
         }
       `;
@@ -123,7 +124,7 @@
     }
   }
 
-  // --- Cosmetic Ad Blocker + Custom Cosmetic Rules + YouTube Ad Skipper ---
+  // --- Cosmetic Ad Blocker + Custom Cosmetic Rules ---
   function applyCosmeticAdBlock() {
     let styleEl = document.getElementById('aether-cosmetic-adblock');
     if (!currentConfig.adBlockEnabled || !currentConfig.cosmeticAdBlock || isAllowlisted()) {
@@ -179,22 +180,8 @@
     styleEl.textContent = baseCss + customCss;
   }
 
-  // Lightweight YouTube ad auto-skipper when ad blocker is active
-  function initYoutubeAdGuard() {
-    if (!hostKey().includes('youtube.com')) return;
-    setInterval(() => {
-      if (!currentConfig.adBlockEnabled || isAllowlisted()) return;
-      const skip = document.querySelector(
-        '.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern'
-      );
-      if (skip) skip.click();
-      const adShowing = document.querySelector('.ad-showing video');
-      if (adShowing && Number.isFinite(adShowing.duration) && adShowing.duration > 0) {
-        adShowing.muted = true;
-        adShowing.currentTime = adShowing.duration;
-      }
-    }, 650);
-  }
+  // YouTube ad guard is handled exclusively by youtube_enhance.js to avoid duplicate mute races.
+  function initYoutubeAdGuard() {}
 
   // --- Zapped Elements (Zen Boosts Element Zapper) ---
   function applyZappedElements() {
@@ -368,12 +355,15 @@
         (runAt === 'document_start' && (phase === 'start' || phase === 'end')) ||
         (runAt !== 'document_start' && phase === 'end');
 
-      if (shouldRunNow && s.js && s.js.trim().length > 0 && !executedScripts.has(s.id)) {
-        executedScripts.add(s.id);
-        try {
-          new Function(s.js)();
-        } catch (err) {
-          console.warn('[Aether Userscript]', s.name, err);
+      if (shouldRunNow && s.js && s.js.trim().length > 0) {
+        const execKey = s.id + ':' + s.js.length + ':' + s.js.slice(0, 64) + ':' + s.js.slice(-64);
+        if (!executedScripts.has(execKey)) {
+          executedScripts.add(execKey);
+          try {
+            new Function(s.js)();
+          } catch (err) {
+            console.warn('[Aether Userscript]', s.name, err);
+          }
         }
       }
     }
@@ -420,22 +410,22 @@
       document.querySelector('meta[name="author"]')?.getAttribute('content') || ''
     ).trim();
 
-    const candidates = [
+    const semanticCandidates = [
       document.querySelector('article'),
       document.querySelector('main'),
-      document.querySelector('[role="main"]'),
-      document.body
+      document.querySelector('[role="main"]')
     ].filter(Boolean);
 
-    let bestRoot = candidates[0] || document.body;
+    let bestRoot = null;
     let bestScore = 0;
-    for (const c of candidates) {
+    for (const c of semanticCandidates) {
       const len = (c.textContent || '').trim().length;
-      if (len > bestScore) {
+      if (len >= 280 && len > bestScore) {
         bestScore = len;
         bestRoot = c;
       }
     }
+    if (!bestRoot) bestRoot = document.body;
 
     const blocks = [];
     let words = 0;
@@ -482,6 +472,7 @@
     const existing = document.getElementById('aether-reader-overlay');
     if (existing) {
       existing.remove();
+      document.documentElement.removeAttribute('data-aether-reader');
       document.documentElement.style.overflow = '';
       browser.runtime.sendMessage({ type: 'readerState', active: false }).catch(() => {});
       return;
@@ -554,6 +545,7 @@
     }
     wrap.appendChild(body);
     overlay.appendChild(wrap);
+    document.documentElement.setAttribute('data-aether-reader', '1');
     document.documentElement.appendChild(overlay);
     document.documentElement.style.overflow = 'hidden';
     browser.runtime.sendMessage({ type: 'readerState', active: true }).catch(() => {});

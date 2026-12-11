@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import '../models/browser_models.dart';
 import '../state/browser_controller.dart';
 import '../theme/aether_theme.dart';
+import '../widgets/site_favicon.dart';
 
 class TabStudioScreen extends StatefulWidget {
   const TabStudioScreen({
@@ -37,6 +38,7 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
         final space = ctrl.activeSpace;
         final spaceColor = Color(space.colorValue);
         final scheme = Theme.of(context).colorScheme;
+        final spaceLocked = ctrl.isSpaceCurrentlyLocked(space);
         final rawView = ctrl.settings.tabViewMode;
         final viewMode = (rawView == 'tree' || rawView == 'list') ? rawView : 'grid';
 
@@ -89,7 +91,6 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
                     Navigator.pop(context);
                   },
                 ),
-              // RAM Hibernation pill
               Padding(
                 padding: const EdgeInsets.only(right: 8),
                 child: ActionChip(
@@ -129,6 +130,7 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
                     final sp = ctrl.spaces[index];
                     final selected = sp.id == space.id;
                     final c = Color(sp.colorValue);
+                    final onC = AetherTheme.contrastOn(c);
                     final count = ctrl.tabsInSpace(sp.id).length;
 
                     return GestureDetector(
@@ -141,12 +143,12 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
                         avatar: Icon(
                           AetherTheme.iconForSpace(sp.iconKey),
                           size: 16,
-                          color: selected ? Colors.white : c,
+                          color: selected ? onC : c,
                         ),
                         label: Text('${sp.name} ($count)'),
                         labelStyle: TextStyle(
                           fontWeight: FontWeight.w600,
-                          color: selected ? Colors.white : scheme.onSurface,
+                          color: selected ? onC : scheme.onSurface,
                         ),
                         onSelected: (_) => ctrl.switchSpace(sp.id),
                       ),
@@ -155,147 +157,207 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
                 ),
               ),
 
-              // Search + View Switcher + New Folder Controls
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 10, 14, 8),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: SizedBox(
-                        height: 40,
-                        child: TextField(
-                          controller: _searchCtrl,
-                          onChanged: (_) => setState(() {}),
-                          decoration: InputDecoration(
-                            hintText: _searchAllSpaces
-                                ? 'Search all spaces...'
-                                : 'Search tabs...',
-                            prefixIcon:
-                                const Icon(Icons.search_rounded, size: 18),
-                            suffixIcon: _query.isNotEmpty
-                                ? IconButton(
-                                    icon: const Icon(Icons.clear_rounded,
-                                        size: 16),
-                                    onPressed: () {
-                                      _searchCtrl.clear();
-                                      setState(() {});
-                                    },
-                                  )
-                                : IconButton(
-                                    tooltip: _searchAllSpaces
-                                        ? 'Searching all spaces'
-                                        : 'Search current space only',
-                                    icon: Icon(
-                                      Icons.public_rounded,
-                                      size: 17,
-                                      color: _searchAllSpaces
-                                          ? spaceColor
-                                          : scheme.onSurfaceVariant,
-                                    ),
-                                    onPressed: () => setState(() =>
-                                        _searchAllSpaces = !_searchAllSpaces),
-                                  ),
-                            contentPadding:
-                                const EdgeInsets.symmetric(vertical: 0),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    // View Mode Toggle: Grid / Tree / List
-                    SegmentedButton<String>(
-                      showSelectedIcon: false,
-                      style: ButtonStyle(
-                        visualDensity: VisualDensity.compact,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        padding: WidgetStateProperty.all(
-                          const EdgeInsets.symmetric(horizontal: 8),
-                        ),
-                      ),
-                      segments: const [
-                        ButtonSegment(
-                          value: 'grid',
-                          icon: Icon(Icons.grid_view_rounded, size: 17),
-                          tooltip: 'Visual Grid',
-                        ),
-                        ButtonSegment(
-                          value: 'tree',
-                          icon: Icon(Icons.account_tree_rounded, size: 17),
-                          tooltip: 'Folders & Tree',
-                        ),
-                        ButtonSegment(
-                          value: 'list',
-                          icon: Icon(Icons.view_list_rounded, size: 17),
-                          tooltip: 'Compact Reorderable List',
-                        ),
-                      ],
-                      selected: {viewMode},
-                      onSelectionChanged: (s) {
-                        ctrl.updateSettings(
-                          ctrl.settings.copyWith(tabViewMode: s.first),
-                        );
-                      },
-                    ),
-                  ],
-                ),
-              ),
-
-              // Pinned Tabs Dock (if any in active space and not searching)
-              if (_query.isEmpty && pinnedTabs.isNotEmpty)
-                Container(
-                  height: 48,
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: ListView.separated(
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    scrollDirection: Axis.horizontal,
-                    itemCount: pinnedTabs.length,
-                    separatorBuilder: (_, _) => const SizedBox(width: 8),
-                    itemBuilder: (context, index) {
-                      final t = pinnedTabs[index];
-                      final isActive = t.id == ctrl.activeTabId;
-                      return GestureDetector(
-                        onLongPress: () => _showTabActionsSheet(context, t),
-                        child: InputChip(
-                          selected: isActive,
-                          selectedColor: spaceColor.withValues(alpha: 0.22),
-                          avatar: Icon(
-                            Icons.push_pin_rounded,
-                            size: 14,
-                            color: spaceColor,
-                          ),
-                          label: Text(
-                            t.title.length > 16
-                                ? '${t.title.substring(0, 16)}…'
-                                : t.title,
+              if (spaceLocked)
+                Expanded(
+                  child: Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.lock_rounded, size: 42, color: spaceColor),
+                          const SizedBox(height: 12),
+                          Text(
+                            '${space.name} is Locked',
                             style: const TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
+                              fontSize: 17,
+                              fontWeight: FontWeight.w700,
                             ),
                           ),
-                          onPressed: () {
-                            ctrl.activateTab(t.id);
-                            Navigator.pop(context);
-                          },
-                          onDeleted: () => ctrl.togglePinTab(t.id),
-                          deleteIcon: const Icon(Icons.close_rounded, size: 15),
+                          const SizedBox(height: 6),
+                          Text(
+                            'Unlock this space in the Zen Sidebar to manage its tabs.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 13,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                )
+              else ...[
+                // Search + View Switcher + New Folder Controls
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 10, 14, 8),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: SizedBox(
+                          height: 40,
+                          child: TextField(
+                            controller: _searchCtrl,
+                            onChanged: (_) => setState(() {}),
+                            decoration: InputDecoration(
+                              hintText: _searchAllSpaces
+                                  ? 'Search all spaces...'
+                                  : 'Search tabs...',
+                              prefixIcon:
+                                  const Icon(Icons.search_rounded, size: 18),
+                              suffixIcon: _query.isNotEmpty
+                                  ? IconButton(
+                                      icon: const Icon(Icons.clear_rounded,
+                                          size: 16),
+                                      onPressed: () {
+                                        _searchCtrl.clear();
+                                        setState(() {});
+                                      },
+                                    )
+                                  : IconButton(
+                                      tooltip: _searchAllSpaces
+                                          ? 'Searching all spaces'
+                                          : 'Search current space only',
+                                      icon: Icon(
+                                        Icons.public_rounded,
+                                        size: 17,
+                                        color: _searchAllSpaces
+                                            ? spaceColor
+                                            : scheme.onSurfaceVariant,
+                                      ),
+                                      onPressed: () => setState(() =>
+                                          _searchAllSpaces = !_searchAllSpaces),
+                                    ),
+                              contentPadding:
+                                  const EdgeInsets.symmetric(vertical: 0),
+                            ),
+                          ),
                         ),
-                      );
-                    },
+                      ),
+                      const SizedBox(width: 8),
+                      // View Mode Toggle: Grid / Tree / List
+                      Container(
+                        height: 40,
+                        padding: const EdgeInsets.all(3),
+                        decoration: BoxDecoration(
+                          color: scheme.surfaceContainerHighest,
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: scheme.outlineVariant.withValues(alpha: 0.6),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            for (final item in const [
+                              ('grid', Icons.grid_view_rounded, 'Visual Grid'),
+                              (
+                                'tree',
+                                Icons.account_tree_rounded,
+                                'Folders & Tree',
+                              ),
+                              (
+                                'list',
+                                Icons.view_list_rounded,
+                                'Compact Reorderable List',
+                              ),
+                            ])
+                              Tooltip(
+                                message: item.$3,
+                                child: Material(
+                                  color: viewMode == item.$1
+                                      ? spaceColor
+                                      : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(11),
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(11),
+                                    onTap: () {
+                                      HapticFeedback.selectionClick();
+                                      ctrl.updateSettings(
+                                        ctrl.settings
+                                            .copyWith(tabViewMode: item.$1),
+                                      );
+                                    },
+                                    child: SizedBox(
+                                      width: 34,
+                                      height: 34,
+                                      child: Icon(
+                                        item.$2,
+                                        size: 17,
+                                        color: viewMode == item.$1
+                                            ? AetherTheme.contrastOn(spaceColor)
+                                            : scheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
                 ),
 
-              // Main Tab Content Body
-              Expanded(
-                child: _query.isNotEmpty
-                    ? _buildSearchResults(context, filteredTabs)
-                    : viewMode == 'tree'
-                        ? _buildTreeAndFoldersView(context, space)
-                        : viewMode == 'list'
-                            ? _buildCompactReorderableList(
-                                context, allSpaceTabs, spaceColor)
-                            : _buildVisualGridView(
-                                context, regularTabs, spaceColor),
-              ),
+                // Pinned Tabs Dock (if any in active space and not searching)
+                if (_query.isEmpty && pinnedTabs.isNotEmpty)
+                  Container(
+                    height: 48,
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: ListView.separated(
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      scrollDirection: Axis.horizontal,
+                      itemCount: pinnedTabs.length,
+                      separatorBuilder: (_, _) => const SizedBox(width: 8),
+                      itemBuilder: (context, index) {
+                        final t = pinnedTabs[index];
+                        final isActive = t.id == ctrl.activeTabId;
+                        return GestureDetector(
+                          onLongPress: () => _showTabActionsSheet(context, t),
+                          child: InputChip(
+                            selected: isActive,
+                            selectedColor: spaceColor.withValues(alpha: 0.22),
+                            avatar: Icon(
+                              Icons.push_pin_rounded,
+                              size: 14,
+                              color: spaceColor,
+                            ),
+                            label: Text(
+                              t.title.length > 16
+                                  ? '${t.title.substring(0, 16)}…'
+                                  : t.title,
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            onPressed: () {
+                              ctrl.activateTab(t.id);
+                              Navigator.pop(context);
+                            },
+                            onDeleted: () => ctrl.togglePinTab(t.id),
+                            deleteIcon:
+                                const Icon(Icons.close_rounded, size: 15),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+
+                // Main Tab Content Body
+                Expanded(
+                  child: _query.isNotEmpty
+                      ? _buildSearchResults(context, filteredTabs)
+                      : viewMode == 'tree'
+                          ? _buildTreeAndFoldersView(context, space)
+                          : viewMode == 'list'
+                              ? _buildCompactReorderableList(
+                                  context, allSpaceTabs, spaceColor)
+                              : _buildVisualGridView(
+                                  context, regularTabs, spaceColor),
+                ),
+              ],
             ],
           ),
           bottomNavigationBar: SafeArea(
@@ -310,28 +372,52 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
                 ),
               ),
               child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  OutlinedButton.icon(
-                    onPressed: () => _showFolderEditorDialog(context),
-                    icon: const Icon(Icons.create_new_folder_outlined, size: 18),
-                    label: const Text('New Folder'),
-                  ),
-                  const Spacer(),
-                  FilledButton.icon(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: spaceColor,
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 18,
-                        vertical: 11,
+                  Flexible(
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 11,
+                        ),
+                      ),
+                      onPressed: spaceLocked
+                          ? null
+                          : () => _showFolderEditorDialog(context),
+                      icon: const Icon(Icons.create_new_folder_outlined,
+                          size: 18),
+                      label: const Text(
+                        'New Folder',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                       ),
                     ),
-                    onPressed: () async {
-                      await ctrl.createTab(activate: true);
-                      if (context.mounted) Navigator.pop(context);
-                    },
-                    icon: const Icon(Icons.add_rounded, size: 20),
-                    label: Text(space.isPrivate ? 'Private Tab' : 'New Tab'),
+                  ),
+                  const SizedBox(width: 10),
+                  Flexible(
+                    child: FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: spaceColor,
+                        foregroundColor: AetherTheme.contrastOn(spaceColor),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 11,
+                        ),
+                      ),
+                      onPressed: spaceLocked
+                          ? null
+                          : () async {
+                              await ctrl.createTab(activate: true);
+                              if (context.mounted) Navigator.pop(context);
+                            },
+                      icon: const Icon(Icons.add_rounded, size: 20),
+                      label: Text(
+                        space.isPrivate ? 'Private Tab' : 'New Tab',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
                   ),
                 ],
               ),
@@ -342,7 +428,7 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
     );
   }
 
-  // --- Mode 1: Visual Card Grid with Drag & Drop ---
+  // --- Mode 1: Visual Card Grid with Smooth Drag & Drop Reordering ---
 
   Widget _buildVisualGridView(
     BuildContext context,
@@ -355,7 +441,6 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
     return CustomScrollView(
       physics: const BouncingScrollPhysics(),
       slivers: [
-        // Quick Folder Drop Targets Row if folders exist
         if (rootFolders.isNotEmpty)
           SliverToBoxAdapter(
             child: SizedBox(
@@ -388,7 +473,7 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w600,
-                            color: hovering ? Colors.white : null,
+                            color: hovering ? AetherTheme.contrastOn(fc) : null,
                           ),
                         ),
                         onPressed: () {
@@ -427,26 +512,15 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
                 (context, index) {
                   final tab = tabs[index];
                   return DragTarget<String>(
+                    onWillAcceptWithDetails: (d) => d.data != tab.id,
                     onAcceptWithDetails: (details) {
-                      final draggedId = details.data;
-                      if (draggedId == tab.id) return;
-                      final spaceList = ctrl.activeSpaceTabs;
-                      final oldIdx =
-                          spaceList.indexWhere((t) => t.id == draggedId);
-                      final newIdx =
-                          spaceList.indexWhere((t) => t.id == tab.id);
-                      if (oldIdx >= 0 && newIdx >= 0) {
-                        HapticFeedback.lightImpact();
-                        ctrl.reorderTabsInSpace(
-                          ctrl.activeSpaceId,
-                          oldIdx,
-                          newIdx > oldIdx ? newIdx + 1 : newIdx,
-                        );
-                      }
+                      HapticFeedback.lightImpact();
+                      ctrl.reorderTabById(details.data, tab.id);
                     },
                     builder: (ctx, candidates, _) {
                       return LongPressDraggable<String>(
                         data: tab.id,
+                        delay: const Duration(milliseconds: 220),
                         feedback: Material(
                           color: Colors.transparent,
                           child: SizedBox(
@@ -481,7 +555,7 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
                           ),
                         ),
                         child: AnimatedScale(
-                          scale: candidates.isNotEmpty ? 1.03 : 1.0,
+                          scale: candidates.isNotEmpty ? 1.04 : 1.0,
                           duration: const Duration(milliseconds: 120),
                           child: _TabGridCard(
                             tab: tab,
@@ -521,12 +595,9 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
       children: [
-        // Nested Folders Tree
         ...rootFolders.map(
           (f) => _buildFolderBranch(context, f, depth: 0),
         ),
-
-        // Ungrouped Tabs Drop Target Header
         DragTarget<String>(
           onAcceptWithDetails: (details) {
             ctrl.moveTabToFolder(details.data, null);
@@ -576,7 +647,7 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
         .toList();
 
     return Padding(
-      padding: EdgeInsets.only(left: depth * 16.0, bottom: 8),
+      padding: EdgeInsets.only(left: (depth * 14.0).clamp(0.0, 32.0), bottom: 8),
       child: DragTarget<String>(
         onAcceptWithDetails: (details) {
           HapticFeedback.mediumImpact();
@@ -587,21 +658,16 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
           final hovering = candidates.isNotEmpty;
           return Container(
             decoration: BoxDecoration(
-              color: hovering
-                  ? fc.withValues(alpha: 0.16)
-                  : scheme.surface,
+              color: hovering ? fc.withValues(alpha: 0.16) : scheme.surface,
               borderRadius: BorderRadius.circular(16),
               border: Border.all(
-                color: hovering
-                    ? fc
-                    : fc.withValues(alpha: 0.35),
+                color: hovering ? fc : fc.withValues(alpha: 0.35),
                 width: hovering ? 1.8 : 1,
               ),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // Folder Header
                 InkWell(
                   borderRadius: BorderRadius.circular(16),
                   onTap: () => ctrl.toggleFolderCollapsed(folder.id),
@@ -746,7 +812,6 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
                     ),
                   ),
                 ),
-
                 if (!folder.isCollapsed) ...[
                   if (directTabs.isEmpty && childFolders.isEmpty)
                     Padding(
@@ -775,8 +840,11 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
                       padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
                       child: Column(
                         children: childFolders
-                            .map((cf) =>
-                                _buildFolderBranch(context, cf, depth: 1))
+                            .map((cf) => _buildFolderBranch(
+                                  context,
+                                  cf,
+                                  depth: depth + 1,
+                                ))
                             .toList(),
                       ),
                     ),
@@ -847,91 +915,125 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
               : scheme.outlineVariant.withValues(alpha: 0.4),
         ),
       ),
-      child: ListTile(
-        dense: true,
-        contentPadding: const EdgeInsets.only(left: 10, right: 4),
-        leading: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (indentDepth > 0)
-              Padding(
-                padding: const EdgeInsets.only(right: 4),
-                child: Icon(
-                  Icons.subdirectory_arrow_right_rounded,
-                  size: 15,
-                  color: scheme.onSurfaceVariant,
+      child: Material(
+        type: MaterialType.transparency,
+        child: ListTile(
+          dense: true,
+          contentPadding: const EdgeInsets.only(left: 10, right: 4),
+          leading: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (indentDepth > 0)
+                Padding(
+                  padding: const EdgeInsets.only(right: 4),
+                  child: Icon(
+                    Icons.subdirectory_arrow_right_rounded,
+                    size: 15,
+                    color: scheme.onSurfaceVariant,
+                  ),
                 ),
-              ),
-            CircleAvatar(
-              radius: 14,
-              backgroundColor: tab.isSleeping
-                  ? scheme.outlineVariant.withValues(alpha: 0.4)
-                  : spaceColor.withValues(alpha: 0.18),
-              child: Icon(
-                tab.isSleeping
-                    ? Icons.bedtime_rounded
-                    : tab.isHomePage
-                        ? Icons.home_rounded
-                        : Icons.public_rounded,
-                size: 14,
-                color: tab.isSleeping ? scheme.onSurfaceVariant : spaceColor,
-              ),
-            ),
-          ],
-        ),
-        title: Text(
-          tab.title,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            fontSize: 13.5,
-            fontWeight: isActive ? FontWeight.w700 : FontWeight.w500,
-            color: tab.isSleeping ? scheme.onSurfaceVariant : scheme.onSurface,
+              if (!tab.isSleeping && !tab.isHomePage)
+                SiteFavicon(
+                  url: tab.url,
+                  faviconUrl: tab.faviconUrl,
+                  fallbackText: tab.monogram,
+                  accentColor: spaceColor,
+                  size: 28,
+                  borderRadius: 8,
+                )
+              else
+                CircleAvatar(
+                  radius: 14,
+                  backgroundColor: tab.isSleeping
+                      ? scheme.outlineVariant.withValues(alpha: 0.4)
+                      : spaceColor.withValues(alpha: 0.18),
+                  child: Icon(
+                    tab.isSleeping
+                        ? Icons.bedtime_rounded
+                        : Icons.home_rounded,
+                    size: 14,
+                    color: tab.isSleeping ? scheme.onSurfaceVariant : spaceColor,
+                  ),
+                ),
+            ],
           ),
-        ),
-        subtitle: Text(
-          tab.isSleeping ? 'Sleeping · ${tab.displayHost}' : tab.displayHost,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
-        ),
-        trailing: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            IconButton(
-              visualDensity: VisualDensity.compact,
-              icon: const Icon(Icons.more_horiz_rounded, size: 18),
-              onPressed: () => _showTabActionsSheet(context, tab),
+          title: Text(
+            tab.displayTitle,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 13.5,
+              fontWeight: isActive ? FontWeight.w700 : FontWeight.w500,
+              color:
+                  tab.isSleeping ? scheme.onSurfaceVariant : scheme.onSurface,
             ),
-            IconButton(
-              visualDensity: VisualDensity.compact,
-              icon: const Icon(Icons.close_rounded, size: 18),
-              onPressed: () => ctrl.closeTab(tab.id),
-            ),
-          ],
+          ),
+          subtitle: Text(
+            tab.isSleeping ? 'Sleeping · ${tab.displayHost}' : tab.displayHost,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
+          ),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.more_horiz_rounded, size: 18),
+                onPressed: () => _showTabActionsSheet(context, tab),
+              ),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.close_rounded, size: 18),
+                onPressed: () => ctrl.closeTab(tab.id),
+              ),
+            ],
+          ),
+          onTap: () {
+            ctrl.activateTab(tab.id);
+            Navigator.pop(context);
+          },
         ),
-        onTap: () {
-          ctrl.activateTab(tab.id);
-          Navigator.pop(context);
-        },
       ),
     );
 
-    return LongPressDraggable<String>(
-      data: tab.id,
-      feedback: Material(
-        color: Colors.transparent,
-        child: SizedBox(
-          width: 260,
-          child: Opacity(opacity: 0.9, child: tile),
-        ),
+    return DragTarget<String>(
+      onWillAcceptWithDetails: (d) => d.data != tab.id,
+      onAcceptWithDetails: (d) {
+        HapticFeedback.selectionClick();
+        ctrl.reorderTabById(d.data, tab.id);
+      },
+      builder: (ctx, candidates, _) => Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (candidates.isNotEmpty)
+            Container(
+              height: 2.5,
+              margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+              decoration: BoxDecoration(
+                color: spaceColor,
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+          LongPressDraggable<String>(
+            data: tab.id,
+            delay: const Duration(milliseconds: 220),
+            feedback: Material(
+              color: Colors.transparent,
+              child: SizedBox(
+                width: 260,
+                child: Opacity(opacity: 0.9, child: tile),
+              ),
+            ),
+            childWhenDragging: Opacity(opacity: 0.35, child: tile),
+            child: tile,
+          ),
+        ],
       ),
-      childWhenDragging: Opacity(opacity: 0.35, child: tile),
-      child: tile,
     );
   }
 
-  // --- Mode 3: Compact Reorderable List ---
+  // --- Mode 3: Compact Reorderable List (instant drag-handle reordering!) ---
 
   Widget _buildCompactReorderableList(
     BuildContext context,
@@ -940,12 +1042,12 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
   ) {
     final ctrl = widget.controller;
     return ReorderableListView.builder(
+      buildDefaultDragHandles: false,
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
       itemCount: tabs.length,
       onReorderItem: (oldIndex, newIndex) {
         HapticFeedback.selectionClick();
-        final adjusted = newIndex > oldIndex ? newIndex + 1 : newIndex;
-        ctrl.reorderTabsInSpace(ctrl.activeSpaceId, oldIndex, adjusted);
+        ctrl.reorderTabsInSpace(ctrl.activeSpaceId, oldIndex, newIndex);
       },
       itemBuilder: (context, index) {
         final tab = tabs[index];
@@ -980,46 +1082,78 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
                     : scheme.outlineVariant.withValues(alpha: 0.5),
               ),
             ),
-            child: ListTile(
-              dense: true,
-              leading: Icon(
-                tab.isPinned
-                    ? Icons.push_pin_rounded
-                    : tab.isSleeping
-                        ? Icons.bedtime_rounded
-                        : Icons.drag_indicator_rounded,
-                size: 18,
-                color: tab.isPinned
-                    ? spaceColor
-                    : scheme.onSurfaceVariant,
-              ),
-              title: Text(
-                tab.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: isActive ? FontWeight.w700 : FontWeight.w500,
+            child: Material(
+              type: MaterialType.transparency,
+              child: ListTile(
+                dense: true,
+                contentPadding: const EdgeInsets.only(left: 6, right: 4),
+                leading: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ReorderableDragStartListener(
+                      index: index,
+                      child: Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: Icon(
+                          Icons.drag_indicator_rounded,
+                          size: 19,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    if (!tab.isSleeping && !tab.isHomePage)
+                      SiteFavicon(
+                        url: tab.url,
+                        faviconUrl: tab.faviconUrl,
+                        fallbackText: tab.monogram,
+                        accentColor: spaceColor,
+                        size: 26,
+                        borderRadius: 7,
+                      )
+                    else
+                      Icon(
+                        tab.isPinned
+                            ? Icons.push_pin_rounded
+                            : tab.isSleeping
+                                ? Icons.bedtime_rounded
+                                : Icons.home_outlined,
+                        size: 18,
+                        color: tab.isPinned
+                            ? spaceColor
+                            : scheme.onSurfaceVariant,
+                      ),
+                  ],
                 ),
+                title: Text(
+                  tab.displayTitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: isActive ? FontWeight.w700 : FontWeight.w500,
+                  ),
+                ),
+                subtitle: Text(
+                  [
+                    tab.displayHost,
+                    if (tab.isPinned) 'Pinned',
+                    if (folderName != null) '📁 $folderName',
+                    if (tab.isSleeping) 'Sleeping',
+                  ].join(' · '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style:
+                      TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
+                ),
+                trailing: IconButton(
+                  icon: const Icon(Icons.more_vert_rounded, size: 18),
+                  onPressed: () => _showTabActionsSheet(context, tab),
+                ),
+                onTap: () {
+                  ctrl.activateTab(tab.id);
+                  Navigator.pop(context);
+                },
               ),
-              subtitle: Text(
-                [
-                  tab.displayHost,
-                  if (folderName != null) '📁 $folderName',
-                  if (tab.isSleeping) 'Sleeping',
-                ].join(' · '),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
-              ),
-              trailing: IconButton(
-                icon: const Icon(Icons.more_vert_rounded, size: 18),
-                onPressed: () => _showTabActionsSheet(context, tab),
-              ),
-              onTap: () {
-                ctrl.activateTab(tab.id);
-                Navigator.pop(context);
-              },
             ),
           ),
         );
@@ -1163,49 +1297,52 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
     showModalBottomSheet<void>(
       context: context,
       builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const ListTile(
-              title: Text(
-                'Move Tab to Folder',
-                style: TextStyle(fontWeight: FontWeight.w700),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const ListTile(
+                title: Text(
+                  'Move Tab to Folder',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
               ),
-            ),
-            ListTile(
-              leading: const Icon(Icons.layers_clear_outlined),
-              title: const Text('Ungrouped (No Folder)'),
-              trailing: tab.folderId == null
-                  ? const Icon(Icons.check_rounded)
-                  : null,
-              onTap: () {
-                widget.controller.moveTabToFolder(tab.id, null);
-                Navigator.pop(ctx);
-              },
-            ),
-            ...folders.map(
-              (f) => ListTile(
-                leading: Icon(Icons.folder_rounded, color: Color(f.colorValue)),
-                title: Text(f.name),
-                trailing: tab.folderId == f.id
+              ListTile(
+                leading: const Icon(Icons.layers_clear_outlined),
+                title: const Text('Ungrouped (No Folder)'),
+                trailing: tab.folderId == null
                     ? const Icon(Icons.check_rounded)
                     : null,
                 onTap: () {
-                  widget.controller.moveTabToFolder(tab.id, f.id);
+                  widget.controller.moveTabToFolder(tab.id, null);
                   Navigator.pop(ctx);
                 },
               ),
-            ),
-            ListTile(
-              leading: const Icon(Icons.create_new_folder_outlined),
-              title: const Text('+ Create New Folder'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _showFolderEditorDialog(context, attachTabId: tab.id);
-              },
-            ),
-            const SizedBox(height: 8),
-          ],
+              ...folders.map(
+                (f) => ListTile(
+                  leading:
+                      Icon(Icons.folder_rounded, color: Color(f.colorValue)),
+                  title: Text(f.name),
+                  trailing: tab.folderId == f.id
+                      ? const Icon(Icons.check_rounded)
+                      : null,
+                  onTap: () {
+                    widget.controller.moveTabToFolder(tab.id, f.id);
+                    Navigator.pop(ctx);
+                  },
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Icons.create_new_folder_outlined),
+                title: const Text('+ Create New Folder'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _showFolderEditorDialog(context, attachTabId: tab.id);
+                },
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
         ),
       ),
     );
@@ -1215,32 +1352,35 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
     showModalBottomSheet<void>(
       context: context,
       builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const ListTile(
-              title: Text(
-                'Move Tab to Space',
-                style: TextStyle(fontWeight: FontWeight.w700),
-              ),
-            ),
-            ...widget.controller.spaces.map(
-              (s) => ListTile(
-                leading: Icon(
-                  AetherTheme.iconForSpace(s.iconKey),
-                  color: Color(s.colorValue),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const ListTile(
+                title: Text(
+                  'Move Tab to Space',
+                  style: TextStyle(fontWeight: FontWeight.w700),
                 ),
-                title: Text(s.name),
-                trailing:
-                    tab.spaceId == s.id ? const Icon(Icons.check_rounded) : null,
-                onTap: () {
-                  widget.controller.moveTabToSpace(tab.id, s.id);
-                  Navigator.pop(ctx);
-                },
               ),
-            ),
-            const SizedBox(height: 8),
-          ],
+              ...widget.controller.spaces.map(
+                (s) => ListTile(
+                  leading: Icon(
+                    AetherTheme.iconForSpace(s.iconKey),
+                    color: Color(s.colorValue),
+                  ),
+                  title: Text(s.name),
+                  trailing: tab.spaceId == s.id
+                      ? const Icon(Icons.check_rounded)
+                      : null,
+                  onTap: () {
+                    widget.controller.moveTabToSpace(tab.id, s.id);
+                    Navigator.pop(ctx);
+                  },
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
         ),
       ),
     );
@@ -1258,83 +1398,89 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
     showDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setState) => AlertDialog(
-          title: Text(
-            existing != null
-                ? 'Edit Folder'
-                : parentFolderId != null
-                    ? 'New Nested Sub-folder'
-                    : 'New Tab Folder',
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: nameCtrl,
-                autofocus: true,
-                decoration: const InputDecoration(
-                  labelText: 'Folder Name',
-                  hintText: 'e.g. Research, Docs, Shopping',
-                ),
-              ),
-              const SizedBox(height: 14),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: AetherTheme.accentPalette.map((c) {
-                  return GestureDetector(
-                    onTap: () => setState(() => colorVal = c),
-                    child: Container(
-                      width: 28,
-                      height: 28,
-                      decoration: BoxDecoration(
-                        color: Color(c),
-                        shape: BoxShape.circle,
-                        border: c == colorVal
-                            ? Border.all(color: Colors.white, width: 2.5)
-                            : null,
-                      ),
+        builder: (ctx, setState) {
+          final ringColor = Theme.of(ctx).colorScheme.onSurface;
+          return AlertDialog(
+            title: Text(
+              existing != null
+                  ? 'Edit Folder'
+                  : parentFolderId != null
+                      ? 'New Nested Sub-folder'
+                      : 'New Tab Folder',
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(
+                    controller: nameCtrl,
+                    autofocus: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Folder Name',
+                      hintText: 'e.g. Research, Docs, Shopping',
                     ),
-                  );
-                }).toList(),
+                  ),
+                  const SizedBox(height: 14),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: AetherTheme.accentPalette.map((c) {
+                      return GestureDetector(
+                        onTap: () => setState(() => colorVal = c),
+                        child: Container(
+                          width: 28,
+                          height: 28,
+                          decoration: BoxDecoration(
+                            color: Color(c),
+                            shape: BoxShape.circle,
+                            border: c == colorVal
+                                ? Border.all(color: ringColor, width: 2.5)
+                                : null,
+                          ),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  if (existing != null) {
+                    widget.controller.updateFolder(
+                      existing.id,
+                      name: nameCtrl.text.trim().isEmpty
+                          ? existing.name
+                          : nameCtrl.text.trim(),
+                      colorValue: colorVal,
+                    );
+                  } else {
+                    final created = widget.controller.createFolder(
+                      name: nameCtrl.text.trim().isEmpty
+                          ? 'Group'
+                          : nameCtrl.text.trim(),
+                      colorValue: colorVal,
+                      parentFolderId: parentFolderId,
+                    );
+                    if (attachTabId != null) {
+                      widget.controller
+                          .moveTabToFolder(attachTabId, created.id);
+                    }
+                  }
+                  Navigator.pop(ctx);
+                },
+                child: Text(existing != null ? 'Save' : 'Create'),
               ),
             ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () {
-                if (existing != null) {
-                  widget.controller.updateFolder(
-                    existing.id,
-                    name: nameCtrl.text.trim().isEmpty
-                        ? existing.name
-                        : nameCtrl.text.trim(),
-                    colorValue: colorVal,
-                  );
-                } else {
-                  final created = widget.controller.createFolder(
-                    name: nameCtrl.text.trim().isEmpty
-                        ? 'Group'
-                        : nameCtrl.text.trim(),
-                    colorValue: colorVal,
-                    parentFolderId: parentFolderId,
-                  );
-                  if (attachTabId != null) {
-                    widget.controller.moveTabToFolder(attachTabId, created.id);
-                  }
-                }
-                Navigator.pop(ctx);
-              },
-              child: Text(existing != null ? 'Save' : 'Create'),
-            ),
-          ],
-        ),
+          );
+        },
       ),
-    );
+    ).whenComplete(nameCtrl.dispose);
   }
 
   void _showSpaceEditorDialog(
@@ -1349,133 +1495,137 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
     showDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setState) => AlertDialog(
-          title: Text(existing != null ? 'Edit Space' : 'Create Workspace'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                TextField(
-                  controller: nameCtrl,
-                  autofocus: true,
-                  decoration: const InputDecoration(
-                    labelText: 'Space Name',
-                    hintText: 'e.g. Dev, Media, Travel',
+        builder: (ctx, setState) {
+          final ringColor = Theme.of(ctx).colorScheme.onSurface;
+          return AlertDialog(
+            title: Text(existing != null ? 'Edit Space' : 'Create Workspace'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    controller: nameCtrl,
+                    autofocus: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Space Name',
+                      hintText: 'e.g. Dev, Media, Travel',
+                    ),
                   ),
-                ),
-                if (existing == null) ...[
-                  const SizedBox(height: 10),
-                  SwitchListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('Private / Incognito Space'),
-                    subtitle: const Text('Isolated cookies, zero history saved'),
-                    value: isPrivate,
-                    onChanged: (v) => setState(() => isPrivate = v),
-                  ),
-                ],
-                const SizedBox(height: 12),
-                const Text('Color',
-                    style:
-                        TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: AetherTheme.accentPalette.map((c) {
-                    return GestureDetector(
-                      onTap: () => setState(() => colorVal = c),
-                      child: Container(
-                        width: 28,
-                        height: 28,
-                        decoration: BoxDecoration(
-                          color: Color(c),
-                          shape: BoxShape.circle,
-                          border: c == colorVal
-                              ? Border.all(color: Colors.white, width: 2.5)
-                              : null,
-                        ),
-                      ),
-                    );
-                  }).toList(),
-                ),
-                const SizedBox(height: 14),
-                const Text('Icon',
-                    style:
-                        TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: AetherTheme.spaceIcons.entries.map((entry) {
-                    final selected = entry.key == iconKey;
-                    return InkWell(
-                      borderRadius: BorderRadius.circular(10),
-                      onTap: () => setState(() => iconKey = entry.key),
-                      child: Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: selected
-                              ? Color(colorVal).withValues(alpha: 0.25)
-                              : Colors.transparent,
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(
-                            color: selected
-                                ? Color(colorVal)
-                                : Colors.grey.withValues(alpha: 0.3),
+                  if (existing == null) ...[
+                    const SizedBox(height: 10),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Private / Incognito Space'),
+                      subtitle:
+                          const Text('Isolated cookies, zero history saved'),
+                      value: isPrivate,
+                      onChanged: (v) => setState(() => isPrivate = v),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  const Text('Color',
+                      style: TextStyle(
+                          fontSize: 12.5, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: AetherTheme.accentPalette.map((c) {
+                      return GestureDetector(
+                        onTap: () => setState(() => colorVal = c),
+                        child: Container(
+                          width: 28,
+                          height: 28,
+                          decoration: BoxDecoration(
+                            color: Color(c),
+                            shape: BoxShape.circle,
+                            border: c == colorVal
+                                ? Border.all(color: ringColor, width: 2.5)
+                                : null,
                           ),
                         ),
-                        child: Icon(entry.value, size: 19),
-                      ),
-                    );
-                  }).toList(),
-                ),
-              ],
+                      );
+                    }).toList(),
+                  ),
+                  const SizedBox(height: 14),
+                  const Text('Icon',
+                      style: TextStyle(
+                          fontSize: 12.5, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: AetherTheme.spaceIcons.entries.map((entry) {
+                      final selected = entry.key == iconKey;
+                      return InkWell(
+                        borderRadius: BorderRadius.circular(10),
+                        onTap: () => setState(() => iconKey = entry.key),
+                        child: Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: selected
+                                ? Color(colorVal).withValues(alpha: 0.25)
+                                : Colors.transparent,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: selected
+                                  ? Color(colorVal)
+                                  : Colors.grey.withValues(alpha: 0.3),
+                            ),
+                          ),
+                          child: Icon(entry.value, size: 19),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ],
+              ),
             ),
-          ),
-          actions: [
-            if (existing != null && widget.controller.spaces.length > 1)
+            actions: [
+              if (existing != null && widget.controller.spaces.length > 1)
+                TextButton(
+                  onPressed: () {
+                    widget.controller.deleteSpace(existing.id);
+                    Navigator.pop(ctx);
+                  },
+                  child: const Text('Delete',
+                      style: TextStyle(color: Colors.redAccent)),
+                ),
               TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
                 onPressed: () {
-                  widget.controller.deleteSpace(existing.id);
+                  if (existing != null) {
+                    widget.controller.updateSpace(
+                      existing.id,
+                      name: nameCtrl.text.trim().isEmpty
+                          ? existing.name
+                          : nameCtrl.text.trim(),
+                      iconKey: iconKey,
+                      colorValue: colorVal,
+                    );
+                  } else {
+                    widget.controller.createSpace(
+                      name: nameCtrl.text.trim().isEmpty
+                          ? 'Workspace'
+                          : nameCtrl.text.trim(),
+                      iconKey: iconKey,
+                      colorValue: colorVal,
+                      isPrivate: isPrivate,
+                    );
+                  }
                   Navigator.pop(ctx);
                 },
-                child: const Text('Delete',
-                    style: TextStyle(color: Colors.redAccent)),
+                child: Text(existing != null ? 'Save' : 'Create'),
               ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () {
-                if (existing != null) {
-                  widget.controller.updateSpace(
-                    existing.id,
-                    name: nameCtrl.text.trim().isEmpty
-                        ? existing.name
-                        : nameCtrl.text.trim(),
-                    iconKey: iconKey,
-                    colorValue: colorVal,
-                  );
-                } else {
-                  widget.controller.createSpace(
-                    name: nameCtrl.text.trim().isEmpty
-                        ? 'Workspace'
-                        : nameCtrl.text.trim(),
-                    iconKey: iconKey,
-                    colorValue: colorVal,
-                    isPrivate: isPrivate,
-                  );
-                }
-                Navigator.pop(ctx);
-              },
-              child: Text(existing != null ? 'Save' : 'Create'),
-            ),
-          ],
-        ),
+            ],
+          );
+        },
       ),
-    );
+    ).whenComplete(nameCtrl.dispose);
   }
 }
 
@@ -1572,7 +1722,7 @@ class _TabGridCard extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      tab.title,
+                      tab.displayTitle,
                       maxLines: 3,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(

@@ -1,13 +1,14 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import '../models/browser_models.dart';
 import '../state/browser_controller.dart';
+import 'glass_surface.dart';
+import 'site_favicon.dart';
 
-/// Zen-clean floating capsule bottom navigation bar.
-/// - Swipe left/right on the capsule: switch tabs seamlessly
-/// - Swipe up on the capsule: open Zen Vertical Sidebar
-/// - Tap shield pill: Aether Shield (uBlock-class blocker) & Zen Boosts
-/// - Tap URL pill: Zen Floating Command & URL Bar
-/// - Tap tab count: Zen Sidebar | Long-press: New Tab
+/// Refined Apple/Zen Frosted Glass floating bottom capsule bar.
+/// - Isolated progress sliver via ValueListenableBuilder (zero full-bar rebuilds).
+/// - Displays real website favicon, security lock, clean site host/title, and reload/stop.
+/// - Automatically morphs into a smoked-glass YouTube Native Pro Bar ONLY on YouTube.
 class AetherBottomBar extends StatefulWidget {
   const AetherBottomBar({
     super.key,
@@ -32,260 +33,546 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
   double _dragDx = 0;
   double _dragDy = 0;
 
+  String _formatSpeed(double speed) =>
+      speed == speed.roundToDouble() ? '${speed.toInt()}x' : '${speed}x';
+
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.controller;
     final tab = ctrl.activeTab;
     final space = ctrl.activeSpace;
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
     final spaceColor = Color(space.colorValue);
     final tabCount = ctrl.activeSpaceTabs.length;
     final shieldOn =
         ctrl.settings.adBlockEnabled && !ctrl.isSiteAllowlisted(tab.url);
+    final isYtPro = tab.isYouTube && ctrl.settings.youtubeAppMode;
 
-    return GestureDetector(
-      onPanStart: (_) {
-        _dragDx = 0;
-        _dragDy = 0;
-      },
-      onPanUpdate: (d) {
-        _dragDx += d.delta.dx;
-        _dragDy += d.delta.dy;
-      },
-      onPanEnd: (_) {
-        if (_dragDy < -32 && _dragDy.abs() > _dragDx.abs()) {
-          HapticFeedback.lightImpact();
-          widget.onOpenSidebar();
-          return;
-        }
-        if (_dragDx.abs() > 42 && _dragDx.abs() > _dragDy.abs()) {
-          HapticFeedback.selectionClick();
-          ctrl.switchAdjacentTab(_dragDx < 0 ? 1 : -1);
-        }
-      },
-      child: SafeArea(
-        top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // Floating Zen Pill Container
-              Container(
-                height: 52,
-                decoration: BoxDecoration(
-                  color: scheme.surface.withValues(alpha: 0.94),
-                  borderRadius: BorderRadius.circular(26),
-                  border: Border.all(
-                    color: space.isPrivate
-                        ? spaceColor.withValues(alpha: 0.5)
-                        : scheme.outlineVariant.withValues(alpha: 0.55),
-                    width: 1,
+    final glassBorder = isYtPro
+        ? const Color(0xFFFF453A).withValues(alpha: 0.42)
+        : space.isPrivate
+            ? spaceColor.withValues(alpha: 0.48)
+            : isDark
+                ? Colors.white.withValues(alpha: 0.14)
+                : Colors.black.withValues(alpha: 0.08);
+
+    final glassTint = isYtPro
+        ? const Color(0xFF141115).withValues(alpha: 0.84)
+        : null;
+
+    return RepaintBoundary(
+      child: GestureDetector(
+        onPanStart: (_) {
+          _dragDx = 0;
+          _dragDy = 0;
+        },
+        onPanUpdate: (d) {
+          _dragDx += d.delta.dx;
+          _dragDy += d.delta.dy;
+        },
+        onPanEnd: (_) {
+          if (_dragDy < -28 && _dragDy.abs() > _dragDx.abs()) {
+            HapticFeedback.lightImpact();
+            widget.onOpenSidebar();
+            return;
+          }
+          if (_dragDx.abs() > 38 && _dragDx.abs() > _dragDy.abs()) {
+            HapticFeedback.selectionClick();
+            ctrl.switchAdjacentTab(_dragDx < 0 ? 1 : -1);
+          }
+        },
+        child: SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+            child: GlassSurface(
+              height: 58,
+              borderRadius: BorderRadius.circular(29),
+              blurSigma: 22,
+              tintColor: glassTint,
+              borderColor: glassBorder,
+              child: Column(
+                children: [
+                  // Isolated 2px luminous progress sliver
+                  ValueListenableBuilder<int>(
+                    valueListenable: ctrl.progressNotifier,
+                    builder: (_, progress, _) {
+                      if (!tab.isLoading || progress >= 100 || progress <= 0) {
+                        return const SizedBox(height: 2);
+                      }
+                      return SizedBox(
+                        height: 2,
+                        child: LinearProgressIndicator(
+                          value: progress > 5 ? progress / 100.0 : null,
+                          backgroundColor: Colors.transparent,
+                          valueColor: AlwaysStoppedAnimation<Color>(
+                            isYtPro ? const Color(0xFFFF453A) : spaceColor,
+                          ),
+                        ),
+                      );
+                    },
                   ),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withValues(alpha: 0.22),
-                      blurRadius: 18,
-                      offset: const Offset(0, 6),
+                  Expanded(
+                    child: isYtPro
+                        ? _buildYouTubeProRow(context, ctrl, tab)
+                        : _buildStandardGlassRow(
+                            context,
+                            ctrl,
+                            tab,
+                            space,
+                            scheme,
+                            isDark,
+                            spaceColor,
+                            tabCount,
+                            shieldOn,
+                          ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Smoked-Glass YouTube Native Pro Bar (shown ONLY on YouTube).
+  Widget _buildYouTubeProRow(
+    BuildContext context,
+    BrowserController ctrl,
+    BrowserTab tab,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      child: Row(
+        children: [
+          _GlassIconBtn(
+            tooltip: 'Zen Sidebar',
+            icon: Icons.view_sidebar_outlined,
+            color: const Color(0xFFFF5E57),
+            onTap: () {
+              HapticFeedback.selectionClick();
+              widget.onOpenSidebar();
+            },
+          ),
+          _GlassIconBtn(
+            tooltip: 'Back',
+            icon: Icons.arrow_back_ios_new_rounded,
+            size: 16,
+            color: tab.canGoBack ? Colors.white : Colors.white24,
+            onTap: tab.canGoBack ? ctrl.goBack : null,
+          ),
+          const SizedBox(width: 4),
+          // Luminous Floating PiP Popout Capsule
+          Expanded(
+            child: Center(
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(20),
+                  onTap: () {
+                    HapticFeedback.mediumImpact();
+                    ctrl.enterPipMode();
+                  },
+                  child: Container(
+                    height: 36,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        colors: [
+                          const Color(0xFFFF453A).withValues(alpha: 0.30),
+                          const Color(0xFFFF2D55).withValues(alpha: 0.20),
+                        ],
+                      ),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                        color: const Color(0xFFFF5E57).withValues(alpha: 0.55),
+                        width: 0.9,
+                      ),
                     ),
-                  ],
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: Column(
-                  children: [
-                    // Subtle hairline loading progress on top of pill
-                    SizedBox(
-                      height: 2,
-                      child: tab.isLoading
-                          ? LinearProgressIndicator(
-                              value: tab.progress > 5
-                                  ? tab.progress / 100.0
-                                  : null,
-                              backgroundColor: Colors.transparent,
-                              valueColor:
-                                  AlwaysStoppedAnimation<Color>(spaceColor),
-                            )
-                          : const SizedBox.shrink(),
-                    ),
-                    Expanded(
+                    child: const FittedBox(
+                      fit: BoxFit.scaleDown,
                       child: Row(
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          const SizedBox(width: 4),
-                          // Zen Sidebar Drawer Button
-                          IconButton(
-                            tooltip: 'Zen Sidebar',
-                            visualDensity: VisualDensity.compact,
-                            icon: Icon(
-                              Icons.view_sidebar_outlined,
-                              size: 20,
-                              color: spaceColor,
-                            ),
-                            onPressed: () {
-                              HapticFeedback.selectionClick();
-                              widget.onOpenSidebar();
-                            },
+                          Icon(
+                            Icons.picture_in_picture_alt_rounded,
+                            size: 15.5,
+                            color: Color(0xFFFF7A72),
                           ),
-
-                          // Shield / Blocked count pill
-                          InkWell(
-                            borderRadius: BorderRadius.circular(14),
-                            onTap: widget.onOpenShieldSheet,
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 7,
-                                vertical: 6,
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    shieldOn
-                                        ? Icons.shield_rounded
-                                        : Icons.shield_outlined,
-                                    size: 16,
-                                    color: shieldOn
-                                        ? const Color(0xFF34D399)
-                                        : scheme.onSurfaceVariant,
-                                  ),
-                                  if (tab.trackersBlocked > 0) ...[
-                                    const SizedBox(width: 3),
-                                    Text(
-                                      '${tab.trackersBlocked}',
-                                      style: const TextStyle(
-                                        fontSize: 10.5,
-                                        fontWeight: FontWeight.w800,
-                                        color: Color(0xFF34D399),
-                                      ),
-                                    ),
-                                  ],
-                                ],
-                              ),
+                          SizedBox(width: 5),
+                          Text(
+                            'PiP',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 0.2,
+                              color: Colors.white,
                             ),
                           ),
-
-                          // Clean Centered Domain / Omnibox Trigger
-                          Expanded(
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTap: widget.onOpenOmnibox,
-                              child: Container(
-                                height: 34,
-                                padding:
-                                    const EdgeInsets.symmetric(horizontal: 10),
-                                decoration: BoxDecoration(
-                                  color: scheme.surfaceContainerHighest
-                                      .withValues(alpha: 0.65),
-                                  borderRadius: BorderRadius.circular(17),
-                                ),
-                                child: Row(
-                                  children: [
-                                    if (!tab.isHomePage)
-                                      Padding(
-                                        padding:
-                                            const EdgeInsets.only(right: 6),
-                                        child: Icon(
-                                          tab.isSecure
-                                              ? Icons.lock_outline_rounded
-                                              : Icons.public_rounded,
-                                          size: 13.5,
-                                          color: tab.isSecure
-                                              ? const Color(0xFF34D399)
-                                              : scheme.onSurfaceVariant,
-                                        ),
-                                      ),
-                                    Expanded(
-                                      child: Text(
-                                        tab.isHomePage
-                                            ? 'Search or /command'
-                                            : tab.displayHost,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 13.5,
-                                          fontWeight: tab.isHomePage
-                                              ? FontWeight.w400
-                                              : FontWeight.w600,
-                                          color: tab.isHomePage
-                                              ? scheme.onSurfaceVariant
-                                              : scheme.onSurface,
-                                        ),
-                                      ),
-                                    ),
-                                    if (!tab.isHomePage)
-                                      GestureDetector(
-                                        onTap: ctrl.reloadOrStop,
-                                        child: Icon(
-                                          tab.isLoading
-                                              ? Icons.close_rounded
-                                              : Icons.refresh_rounded,
-                                          size: 16,
-                                          color: scheme.onSurfaceVariant,
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-
-                          const SizedBox(width: 4),
-                          // Tab Counter Pill (Tap: Zen Sidebar, Long-press: New Tab)
-                          GestureDetector(
-                            onTap: () {
-                              HapticFeedback.selectionClick();
-                              widget.onOpenSidebar();
-                            },
-                            onLongPress: () {
-                              HapticFeedback.mediumImpact();
-                              ctrl.createTab(activate: true);
-                            },
-                            child: Container(
-                              width: 34,
-                              height: 34,
-                              alignment: Alignment.center,
-                              child: Container(
-                                width: 24,
-                                height: 24,
-                                alignment: Alignment.center,
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(8),
-                                  border: Border.all(
-                                    color: space.isPrivate
-                                        ? spaceColor
-                                        : scheme.onSurface
-                                            .withValues(alpha: 0.7),
-                                    width: 1.6,
-                                  ),
-                                ),
-                                child: Text(
-                                  tabCount > 99 ? '∞' : '$tabCount',
-                                  style: TextStyle(
-                                    fontSize: tabCount > 9 ? 10 : 11.5,
-                                    fontWeight: FontWeight.w800,
-                                    color: space.isPrivate
-                                        ? spaceColor
-                                        : scheme.onSurface,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-
-                          // Compact Overflow Menu
-                          IconButton(
-                            tooltip: 'Actions',
-                            visualDensity: VisualDensity.compact,
-                            icon: const Icon(Icons.more_horiz_rounded, size: 20),
-                            onPressed: widget.onOpenMenuSheet,
-                          ),
-                          const SizedBox(width: 2),
                         ],
                       ),
                     ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
+          // Crisp Speed Cycle Pill
+          Material(
+            color: Colors.transparent,
+            child: InkWell(
+              borderRadius: BorderRadius.circular(14),
+              onTap: () {
+                HapticFeedback.selectionClick();
+                ctrl.cycleYoutubeSpeed();
+              },
+              child: Container(
+                height: 32,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: ctrl.youtubeSpeed != 1.0
+                      ? const Color(0xFFFF453A).withValues(alpha: 0.24)
+                      : Colors.white.withValues(alpha: 0.10),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: ctrl.youtubeSpeed != 1.0
+                        ? const Color(0xFFFF5E57).withValues(alpha: 0.5)
+                        : Colors.white.withValues(alpha: 0.12),
+                  ),
+                ),
+                child: Text(
+                  _formatSpeed(ctrl.youtubeSpeed),
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w800,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          _GlassIconBtn(
+            tooltip: 'Loop Video',
+            icon: Icons.repeat_one_rounded,
+            color: ctrl.youtubeLoop ? const Color(0xFFFF5E57) : Colors.white70,
+            onTap: () {
+              HapticFeedback.selectionClick();
+              ctrl.toggleYoutubeLoop();
+            },
+          ),
+          _GlassIconBtn(
+            tooltip: 'Search / URL',
+            icon: Icons.search_rounded,
+            color: Colors.white70,
+            onTap: widget.onOpenOmnibox,
+          ),
+          _GlassIconBtn(
+            tooltip: 'More',
+            icon: Icons.more_horiz_rounded,
+            color: Colors.white70,
+            onTap: widget.onOpenMenuSheet,
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Refined Apple/Zen Frosted Glass Address & Navigation Capsule.
+  Widget _buildStandardGlassRow(
+    BuildContext context,
+    BrowserController ctrl,
+    BrowserTab tab,
+    BrowserSpace space,
+    ColorScheme scheme,
+    bool isDark,
+    Color spaceColor,
+    int tabCount,
+    bool shieldOn,
+  ) {
+    final innerPillColor = isDark
+        ? Colors.white.withValues(alpha: 0.08)
+        : Colors.black.withValues(alpha: 0.05);
+    final innerPillBorder = isDark
+        ? Colors.white.withValues(alpha: 0.11)
+        : Colors.black.withValues(alpha: 0.06);
+
+    final showSubtitle = !tab.isHomePage &&
+        tab.displayTitle.isNotEmpty &&
+        tab.displayTitle.toLowerCase() != tab.displayHost.toLowerCase();
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      child: Row(
+        children: [
+          // Zen Sidebar Trigger
+          _GlassIconBtn(
+            tooltip: 'Zen Sidebar',
+            icon: Icons.view_sidebar_outlined,
+            color: isDark
+                ? spaceColor
+                : Color.lerp(spaceColor, const Color(0xFF101828), 0.25)!,
+            onTap: () {
+              HapticFeedback.selectionClick();
+              widget.onOpenSidebar();
+            },
+          ),
+
+          // Built-in uBlock Shield Pill
+          Material(
+            color: Colors.transparent,
+            child: InkWell(
+              borderRadius: BorderRadius.circular(16),
+              onTap: widget.onOpenShieldSheet,
+              child: Container(
+                height: 34,
+                padding: const EdgeInsets.symmetric(horizontal: 7),
+                alignment: Alignment.center,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      shieldOn ? Icons.shield_rounded : Icons.shield_outlined,
+                      size: 16.5,
+                      color: shieldOn
+                          ? const Color(0xFF10B981)
+                          : scheme.onSurfaceVariant,
+                    ),
+                    if (tab.trackersBlocked > 0) ...[
+                      const SizedBox(width: 3),
+                      Text(
+                        '${tab.trackersBlocked}',
+                        style: const TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFF10B981),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
-            ],
+            ),
+          ),
+          const SizedBox(width: 2),
+
+          // Center Luminous Glass Website / Search Capsule
+          Expanded(
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(21),
+                onTap: widget.onOpenOmnibox,
+                child: Container(
+                  height: 40,
+                  padding: const EdgeInsets.fromLTRB(8, 0, 6, 0),
+                  decoration: BoxDecoration(
+                    color: innerPillColor,
+                    borderRadius: BorderRadius.circular(21),
+                    border: Border.all(color: innerPillBorder, width: 0.8),
+                  ),
+                  child: Row(
+                    children: [
+                      if (!tab.isHomePage) ...[
+                        SiteFavicon(
+                          url: tab.url,
+                          faviconUrl: tab.faviconUrl,
+                          fallbackText: tab.monogram,
+                          accentColor: spaceColor,
+                          size: 24,
+                          borderRadius: 7,
+                        ),
+                        const SizedBox(width: 8),
+                      ] else ...[
+                        Container(
+                          width: 24,
+                          height: 24,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: spaceColor.withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(7),
+                          ),
+                          child: Icon(
+                            Icons.search_rounded,
+                            size: 14.5,
+                            color: isDark ? spaceColor : scheme.primary,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                      Expanded(
+                        child: tab.isHomePage
+                            ? Text(
+                                'Search ${ctrl.settings.activeSearchEngine.name} or /cmd',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w500,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              )
+                            : Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      if (tab.isSecure)
+                                        const Padding(
+                                          padding: EdgeInsets.only(right: 4),
+                                          child: Icon(
+                                            Icons.lock_rounded,
+                                            size: 11,
+                                            color: Color(0xFF10B981),
+                                          ),
+                                        ),
+                                      Expanded(
+                                        child: Text(
+                                          tab.displayHost,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: showSubtitle ? 12.5 : 13.5,
+                                            fontWeight: FontWeight.w700,
+                                            letterSpacing: -0.2,
+                                            height: 1.15,
+                                            color: scheme.onSurface,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  if (showSubtitle)
+                                    Text(
+                                      tab.displayTitle,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        height: 1.15,
+                                        color: scheme.onSurfaceVariant
+                                            .withValues(alpha: 0.85),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                      ),
+                      if (!tab.isHomePage)
+                        GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            ctrl.reloadOrStop();
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.all(5),
+                            child: Icon(
+                              tab.isLoading
+                                  ? Icons.close_rounded
+                                  : Icons.refresh_rounded,
+                              size: 16.5,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+          const SizedBox(width: 4),
+
+          // Sleek Squircle Tab Count Badge (tap: sidebar, long-press: new tab)
+          GestureDetector(
+            onTap: () {
+              HapticFeedback.selectionClick();
+              widget.onOpenSidebar();
+            },
+            onLongPress: () {
+              HapticFeedback.mediumImpact();
+              ctrl.createTab(activate: true);
+            },
+            child: SizedBox(
+              width: 34,
+              height: 36,
+              child: Center(
+                child: Container(
+                  width: 24,
+                  height: 24,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: space.isPrivate
+                        ? spaceColor.withValues(alpha: 0.16)
+                        : innerPillColor,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: space.isPrivate
+                          ? spaceColor
+                          : scheme.onSurface.withValues(alpha: 0.65),
+                      width: 1.5,
+                    ),
+                  ),
+                  child: Text(
+                    tabCount > 99 ? '∞' : '$tabCount',
+                    style: TextStyle(
+                      fontSize: tabCount > 9 ? 10 : 11.5,
+                      fontWeight: FontWeight.w800,
+                      color: space.isPrivate ? spaceColor : scheme.onSurface,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+          // Overflow Actions Button
+          _GlassIconBtn(
+            tooltip: 'Actions',
+            icon: Icons.more_horiz_rounded,
+            color: scheme.onSurface,
+            onTap: widget.onOpenMenuSheet,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _GlassIconBtn extends StatelessWidget {
+  const _GlassIconBtn({
+    required this.tooltip,
+    required this.icon,
+    required this.color,
+    required this.onTap,
+    this.size = 20,
+  });
+
+  final String tooltip;
+  final IconData icon;
+  final Color color;
+  final VoidCallback? onTap;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(18),
+          onTap: onTap,
+          child: SizedBox(
+            width: 34,
+            height: 36,
+            child: Icon(icon, size: size, color: color),
           ),
         ),
       ),
