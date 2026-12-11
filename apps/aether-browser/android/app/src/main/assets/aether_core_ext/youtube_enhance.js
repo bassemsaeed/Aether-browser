@@ -21,6 +21,35 @@
   let bgHookInstalled = false;
   let wasMutedBeforeAd = null;
   let desiredLoop = false;
+  let pipActive = false;
+  let pipEnteredAt = 0;
+  let userPausedInPip = false;
+  const hookedVideos = new WeakSet();
+
+  function attachPipPauseGuard(v) {
+    if (!v || hookedVideos.has(v)) return;
+    hookedVideos.add(v);
+    v.addEventListener('pause', () => {
+      // YouTube's mobile web player often pauses automatically during window resize/blur
+      // when entering Android PiP. Re-resume unless user explicitly paused.
+      if (pipActive && !userPausedInPip && !v.ended && (Date.now() - pipEnteredAt < 2500)) {
+        setTimeout(() => {
+          if (pipActive && !userPausedInPip && v.paused && !v.ended) {
+            v.play().catch(() => {});
+          }
+        }, 60);
+      }
+    });
+  }
+
+  function ensureVideoPlaying() {
+    const v = getActiveVideo();
+    if (!v) return;
+    attachPipPauseGuard(v);
+    if (v.paused && !v.ended && !userPausedInPip) {
+      v.play().catch(() => {});
+    }
+  }
 
   function isSiteAllowlisted() {
     const h = (location.hostname || '').toLowerCase().replace(/^www\./, '');
@@ -222,13 +251,16 @@
     }
 
     if (msg.type === 'pipMode') {
-      if (msg.active) {
+      pipActive = Boolean(msg.active);
+      if (pipActive) {
+        pipEnteredAt = Date.now();
+        userPausedInPip = false;
         document.documentElement.classList.add('aether-yt-pip');
-        const v = getActiveVideo();
-        if (v && v.paused) {
-          v.play().catch(() => {});
-        }
+        ensureVideoPlaying();
+        setTimeout(ensureVideoPlaying, 160);
+        setTimeout(ensureVideoPlaying, 520);
       } else {
+        userPausedInPip = false;
         document.documentElement.classList.remove('aether-yt-pip');
       }
       return;
@@ -237,6 +269,7 @@
     if (msg.type === 'youtubeCmd') {
       const v = getActiveVideo();
       if (!v) return;
+      attachPipPauseGuard(v);
       switch (msg.cmd) {
         case 'setSpeed': {
           const rate = parseFloat(msg.value);
@@ -260,9 +293,27 @@
           }
           break;
         }
+        case 'ensurePlay':
+          if (!userPausedInPip && v.paused && !v.ended) {
+            v.play().catch(() => {});
+          }
+          break;
+        case 'play':
+          userPausedInPip = false;
+          v.play().catch(() => {});
+          break;
+        case 'pause':
+          userPausedInPip = true;
+          v.pause();
+          break;
         case 'playPause':
-          if (v.paused) v.play().catch(() => {});
-          else v.pause();
+          if (v.paused) {
+            userPausedInPip = false;
+            v.play().catch(() => {});
+          } else {
+            userPausedInPip = true;
+            v.pause();
+          }
           break;
       }
     }

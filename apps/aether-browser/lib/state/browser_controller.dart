@@ -2222,6 +2222,31 @@ class BrowserController extends ChangeNotifier {
     }
   }
 
+  /// Chrome-style Empty Cache & Hard Reload (bypasses HTTP/disk cache for current tab).
+  Future<void> emptyCacheAndReload() async {
+    await _bridge.clearBrowsingData(
+      cache: true,
+      cookies: false,
+      siteData: false,
+    );
+    if (!activeTab.isHomePage) {
+      await _bridge.reload(_activeTabId, bypassCache: true);
+      showBanner('Cache emptied & hard reloaded');
+    } else {
+      showBanner('Emptied browser cache');
+    }
+  }
+
+  /// Empties cached files/images/scripts without signing out of websites.
+  Future<void> clearCacheOnly() async {
+    await _bridge.clearBrowsingData(
+      cache: true,
+      cookies: false,
+      siteData: false,
+    );
+    showBanner('Emptied browser cache (logins kept)');
+  }
+
   Future<void> toggleDesktopMode() async {
     final next = !activeTab.isDesktopMode;
     _updateTab(_activeTabId, (t) => t.copyWith(isDesktopMode: next));

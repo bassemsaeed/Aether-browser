@@ -238,6 +238,33 @@ void main() {
       await ctrl.toggleYoutubeLoop();
       expect(ctrl.youtubeLoop, isTrue);
 
+      // Chrome-style Empty Cache & Hard Reload + Clear Cache Only
+      recordedEngineCalls.clear();
+      await ctrl.emptyCacheAndReload();
+      expect(
+        recordedEngineCalls.any((c) =>
+            c.method == 'clearBrowsingData' &&
+            (c.arguments as Map)['cache'] == true &&
+            (c.arguments as Map)['cookies'] == false),
+        isTrue,
+      );
+      expect(
+        recordedEngineCalls.any((c) =>
+            c.method == 'reload' &&
+            (c.arguments as Map)['bypassCache'] == true),
+        isTrue,
+      );
+
+      recordedEngineCalls.clear();
+      await ctrl.clearCacheOnly();
+      expect(
+        recordedEngineCalls.any((c) =>
+            c.method == 'clearBrowsingData' &&
+            (c.arguments as Map)['cache'] == true &&
+            (c.arguments as Map)['siteData'] == false),
+        isTrue,
+      );
+
       // Tracking parameter stripper
       expect(
         ctrl.cleanUrl(

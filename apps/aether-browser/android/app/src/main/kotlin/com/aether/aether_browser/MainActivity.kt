@@ -128,11 +128,10 @@ class MainActivity : FlutterActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        // On Android 12+ (API 31+), setAutoEnterEnabled handles seamless auto-PiP.
-        // Only trigger manually in onUserLeaveHint on Android 8..11 to prevent conflicts.
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-            val ctrl = engineController ?: return
-            if (ctrl.shouldAutoEnterPip()) {
+        val ctrl = engineController ?: return
+        if (ctrl.shouldAutoEnterPip()) {
+            ctrl.prepareForPip()
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
                 enterVideoPipMode(ctrl.videoAspectWidth, ctrl.videoAspectHeight)
             }
         }
@@ -144,6 +143,9 @@ class MainActivity : FlutterActivity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         engineController?.onPipModeChanged(isInPictureInPictureMode)
+        if (isInPictureInPictureMode) {
+            updatePipParams()
+        }
     }
 
     private fun buildPipParams(
@@ -227,6 +229,7 @@ class MainActivity : FlutterActivity() {
     private fun enterVideoPipMode(width: Int, height: Int): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
         return try {
+            engineController?.prepareForPip()
             val autoEnter = engineController?.shouldAutoEnterPip() == true
             enterPictureInPictureMode(buildPipParams(autoEnter, width, height))
         } catch (_: Exception) {

@@ -373,7 +373,56 @@
     });
   }
 
-  // --- Page Metadata ---
+  // --- Page Metadata & Seamless Top Status Bar Color ---
+  function parseColorToHex(colorStr) {
+    if (!colorStr) return '';
+    const s = String(colorStr).trim();
+    if (/^#[0-9a-f]{6}$/i.test(s)) return s.toLowerCase();
+    if (/^#[0-9a-f]{3}$/i.test(s)) {
+      return ('#' + s[1] + s[1] + s[2] + s[2] + s[3] + s[3]).toLowerCase();
+    }
+    const m = s.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)$/i);
+    if (!m) return '';
+    const alpha = m[4] !== undefined ? parseFloat(m[4]) : 1;
+    if (alpha < 0.78) return '';
+    const hex = (n) => Math.max(0, Math.min(255, parseInt(n, 10))).toString(16).padStart(2, '0');
+    return '#' + hex(m[1]) + hex(m[2]) + hex(m[3]);
+  }
+
+  function extractTopBarColor() {
+    if (document.documentElement.getAttribute('data-aether-dark') === '1') {
+      return '#101216';
+    }
+    try {
+      // 1. Prefer matching <meta name="theme-color">
+      const metas = Array.from(document.querySelectorAll('meta[name="theme-color"]'));
+      for (const meta of metas) {
+        const media = meta.getAttribute('media');
+        if (media && window.matchMedia && !window.matchMedia(media).matches) continue;
+        const hex = parseColorToHex(meta.getAttribute('content'));
+        if (hex) return hex;
+      }
+      // 2. Sample topmost visible element under the status bar edge
+      const probeX = Math.max(8, Math.floor((window.innerWidth || 360) / 2));
+      let el = document.elementFromPoint ? document.elementFromPoint(probeX, 4) : null;
+      let steps = 0;
+      while (el && steps < 10) {
+        const bg = getComputedStyle(el).backgroundColor;
+        const hex = parseColorToHex(bg);
+        if (hex) return hex;
+        el = el.parentElement;
+        steps++;
+      }
+      // 3. Fallback to document.body / html computed background
+      for (const root of [document.body, document.documentElement]) {
+        if (!root) continue;
+        const hex = parseColorToHex(getComputedStyle(root).backgroundColor);
+        if (hex) return hex;
+      }
+    } catch (_) {}
+    return '#ffffff';
+  }
+
   function reportPageMeta() {
     try {
       let faviconUrl = '';
@@ -392,12 +441,12 @@
       if (!faviconUrl && location.origin && location.origin.startsWith('http')) {
         faviconUrl = location.origin + '/favicon.ico';
       }
-      const themeMeta = document.querySelector('meta[name="theme-color"]');
+      const themeColor = extractTopBarColor();
       browser.runtime.sendMessage({
         type: 'pageMeta',
         url: location.href,
         faviconUrl,
-        themeColor: themeMeta ? themeMeta.getAttribute('content') || '' : ''
+        themeColor
       }).catch(() => {});
     } catch (_) {}
   }
@@ -564,6 +613,7 @@
     if (message.type === 'configUpdate' && message.config) {
       currentConfig = message.config;
       applyAll(document.readyState === 'loading' ? 'start' : 'end');
+      setTimeout(reportPageMeta, 80);
     } else if (message.type === 'toggleReader') {
       toggleReaderMode(message.theme, message.fontSize);
     } else if (message.type === 'toggleZapper') {
@@ -580,11 +630,132 @@
     }
   }).catch(() => {});
 
+  // --- Chrome-Style Pull-to-Refresh Gesture (triggers only at scroll top) ---
+  function initPullToRefresh() {
+    if (window.__aetherPtrInit || window.top !== window.self) return;
+    window.__aetherPtrInit = true;
+
+    let startY = 0;
+    let startX = 0;
+    let pulling = false;
+    let pullDist = 0;
+    let badge = null;
+    const THRESHOLD = 88;
+
+    function isAtScrollTop(target) {
+      if ((window.scrollY || document.documentElement.scrollTop || 0) > 1) return false;
+      let el = target;
+      let hops = 0;
+      while (el && el !== document.body && el !== document.documentElement && hops < 8) {
+        if (el.scrollTop > 1) return false;
+        el = el.parentElement;
+        hops++;
+      }
+      return true;
+    }
+
+    function ensureBadge() {
+      if (badge) return badge;
+      badge = document.createElement('div');
+      badge.id = 'aether-ptr-badge';
+      badge.style.cssText = [
+        'position:fixed',
+        'top:14px',
+        'left:50%',
+        'width:40px',
+        'height:40px',
+        'margin-left:-20px',
+        'border-radius:999px',
+        'background:#151924',
+        'color:#fff',
+        'border:1px solid rgba(255,255,255,0.18)',
+        'box-shadow:0 6px 20px rgba(0,0,0,0.35)',
+        'display:flex',
+        'align-items:center',
+        'justify-content:center',
+        'font-size:20px',
+        'font-weight:700',
+        'pointer-events:none',
+        'z-index:2147483645',
+        'opacity:0',
+        'transform:translateY(-56px) scale(0.75)',
+        'transition:opacity 120ms ease'
+      ].join(';');
+      badge.textContent = '↻';
+      (document.body || document.documentElement).appendChild(badge);
+      return badge;
+    }
+
+    window.addEventListener('touchstart', (e) => {
+      if (e.touches.length !== 1 || zapperActive) {
+        pulling = false;
+        return;
+      }
+      if (!isAtScrollTop(e.target)) {
+        pulling = false;
+        return;
+      }
+      startY = e.touches[0].clientY;
+      startX = e.touches[0].clientX;
+      pullDist = 0;
+      pulling = true;
+    }, { passive: true });
+
+    window.addEventListener('touchmove', (e) => {
+      if (!pulling || e.touches.length !== 1) return;
+      const dy = e.touches[0].clientY - startY;
+      const dx = Math.abs(e.touches[0].clientX - startX);
+      if (dy <= 6 || dx > dy * 0.75 || (window.scrollY || 0) > 1) {
+        if (pullDist > 0 && badge) {
+          badge.style.opacity = '0';
+          badge.style.transform = 'translateY(-56px) scale(0.75)';
+        }
+        pullDist = 0;
+        if (dy < 0 || dx > 28) pulling = false;
+        return;
+      }
+      pullDist = Math.min(140, dy);
+      const b = ensureBadge();
+      const progress = Math.min(1, pullDist / THRESHOLD);
+      const ty = -46 + progress * 60;
+      const rot = Math.round(progress * 270);
+      b.style.opacity = String(Math.min(1, progress * 1.15));
+      b.style.transform = `translateY(${ty.toFixed(1)}px) scale(${(0.78 + progress * 0.24).toFixed(2)}) rotate(${rot}deg)`;
+      b.style.color = progress >= 1 ? '#8C9EFF' : '#FFFFFF';
+    }, { passive: true });
+
+    const finishPull = () => {
+      if (!pulling) return;
+      const triggered = pullDist >= THRESHOLD;
+      pulling = false;
+      pullDist = 0;
+      if (badge) {
+        badge.style.opacity = '0';
+        badge.style.transform = 'translateY(-56px) scale(0.75)';
+      }
+      if (triggered) {
+        browser.runtime.sendMessage({ type: 'pullToRefresh' }).catch(() => {
+          location.reload();
+        });
+      }
+    };
+
+    window.addEventListener('touchend', finishPull, { passive: true });
+    window.addEventListener('touchcancel', finishPull, { passive: true });
+  }
+
   const onReady = () => {
     applyAll('end');
     reportPageMeta();
+    setTimeout(reportPageMeta, 400);
+    initPullToRefresh();
     initYoutubeAdGuard();
   };
+
+  window.addEventListener('load', () => {
+    reportPageMeta();
+    setTimeout(reportPageMeta, 350);
+  }, { once: true });
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', onReady, { once: true });

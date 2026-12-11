@@ -1,4 +1,3 @@
-import 'dart:ui';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import '../models/browser_models.dart';
@@ -6,12 +5,11 @@ import '../state/browser_controller.dart';
 import '../theme/aether_theme.dart';
 import 'site_favicon.dart';
 
-/// Zen-inspired Frosted Glass vertical sidebar drawer featuring:
+/// Zen-inspired layered vertical sidebar drawer featuring:
+/// - Smooth 60/120fps slide over the live visible webpage (zero BackdropFilter stutter)
 /// - Atmospheric per-workspace gradient tint (with pure OLED support)
-/// - Reorderable Global Essentials squircle grid
-/// - Reorderable Workspace Pinned Tabs (with Reset to Pinned URL)
+/// - Effortless whole-row long-press (180ms) + wide drag-grip tab reordering
 /// - Recursive Collapsible Tab Folders with drag-and-drop & reordering
-/// - Unpinned "Today" tabs with instant drag-handle reordering, ... menu & Sweep
 /// - Locked Space PIN gate (no plaintext PIN leak)
 /// - Bottom Workspace Icon Dock
 class ZenSidebarDrawer extends StatefulWidget {
@@ -93,41 +91,44 @@ class _ZenSidebarDrawerState extends State<ZenSidebarDrawer> {
                     t.url.toLowerCase().contains(q)))
             .toList();
         final rootFolders = ctrl.foldersInSpace(space.id, parentFolderId: null);
+        final drawerRadius = ctrl.settings.sidebarOnRight
+            ? const BorderRadius.horizontal(left: Radius.circular(24))
+            : const BorderRadius.horizontal(right: Radius.circular(24));
 
         return Drawer(
-          width: (MediaQuery.of(context).size.width * 0.85).clamp(288.0, 360.0),
+          width: (MediaQuery.of(context).size.width * 0.80).clamp(272.0, 336.0),
           backgroundColor: Colors.transparent,
           elevation: 0,
-          child: ClipRect(
-            child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
-              child: Container(
-                decoration: BoxDecoration(
-                  gradient: AetherTheme.workspaceGradient(
-                    space,
-                    brightness,
-                    oled: isOled,
-                  ),
-                  border: Border(
-                    right: ctrl.settings.sidebarOnRight
-                        ? BorderSide.none
-                        : BorderSide(
-                            color: isDark
-                                ? Colors.white.withValues(alpha: 0.10)
-                                : Colors.black.withValues(alpha: 0.08),
-                          ),
-                    left: ctrl.settings.sidebarOnRight
-                        ? BorderSide(
-                            color: isDark
-                                ? Colors.white.withValues(alpha: 0.10)
-                                : Colors.black.withValues(alpha: 0.08),
-                          )
-                        : BorderSide.none,
-                  ),
+          shape: RoundedRectangleBorder(borderRadius: drawerRadius),
+          child: ClipRRect(
+            borderRadius: drawerRadius,
+            child: Container(
+              decoration: BoxDecoration(
+                gradient: AetherTheme.workspaceGradient(
+                  space,
+                  brightness,
+                  oled: isOled,
                 ),
-                child: SafeArea(
-                  child: Column(
-                    children: [
+                border: Border(
+                  right: ctrl.settings.sidebarOnRight
+                      ? BorderSide.none
+                      : BorderSide(
+                          color: isDark
+                              ? Colors.white.withValues(alpha: 0.14)
+                              : Colors.black.withValues(alpha: 0.10),
+                        ),
+                  left: ctrl.settings.sidebarOnRight
+                      ? BorderSide(
+                          color: isDark
+                              ? Colors.white.withValues(alpha: 0.14)
+                              : Colors.black.withValues(alpha: 0.10),
+                        )
+                      : BorderSide.none,
+                ),
+              ),
+              child: SafeArea(
+                child: Column(
+                  children: [
                       // Top Calm Workspace Header
                       Padding(
                         padding: const EdgeInsets.fromLTRB(14, 10, 8, 6),
@@ -777,11 +778,10 @@ class _ZenSidebarDrawerState extends State<ZenSidebarDrawer> {
                 ),
               ),
             ),
-          ),
-        );
-      },
-    );
-  }
+          );
+        },
+      );
+    }
 
   Widget _buildLockedSpaceGate(
     BuildContext context,
@@ -1049,175 +1049,191 @@ class _ZenSidebarDrawerState extends State<ZenSidebarDrawer> {
     return DragTarget<String>(
       onWillAcceptWithDetails: (d) => d.data != tab.id,
       onAcceptWithDetails: (d) {
-        HapticFeedback.selectionClick();
+        HapticFeedback.mediumImpact();
         ctrl.reorderTabById(d.data, tab.id);
       },
       builder: (ctx, candidates, _) {
         final hovering = candidates.isNotEmpty;
-        return AnimatedOpacity(
-          duration: const Duration(milliseconds: 180),
+        final rowCard = AnimatedOpacity(
+          duration: const Duration(milliseconds: 160),
           opacity: tab.isSleeping ? 0.56 : 1.0,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (hovering)
-                Container(
-                  height: 2.5,
-                  margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: spaceColor,
-                    borderRadius: BorderRadius.circular(2),
-                  ),
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 120),
+                height: hovering ? 4 : 0,
+                margin: EdgeInsets.symmetric(
+                  horizontal: 8,
+                  vertical: hovering ? 3 : 0,
                 ),
+                decoration: BoxDecoration(
+                  color: spaceColor,
+                  borderRadius: BorderRadius.circular(3),
+                ),
+              ),
               Container(
-                margin: const EdgeInsets.only(bottom: 3),
+                margin: const EdgeInsets.only(bottom: 4),
                 decoration: BoxDecoration(
                   color: hovering
-                      ? spaceColor.withValues(alpha: 0.14)
+                      ? spaceColor.withValues(alpha: 0.22)
                       : isActive
                           ? spaceColor.withValues(alpha: 0.18)
                           : isSplit
-                              ? spaceColor.withValues(alpha: 0.1)
+                              ? spaceColor.withValues(alpha: 0.10)
                               : Colors.transparent,
-                  borderRadius: BorderRadius.circular(11),
-                  border: isActive
+                  borderRadius: BorderRadius.circular(12),
+                  border: isActive || hovering
                       ? Border.all(
-                          color: spaceColor.withValues(alpha: 0.45),
-                          width: 0.9,
+                          color: spaceColor.withValues(
+                            alpha: hovering ? 0.85 : 0.45,
+                          ),
+                          width: hovering ? 1.2 : 0.9,
                         )
                       : null,
                 ),
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(11),
-                  onTap: () {
-                    ctrl.activateTab(tab.id);
-                    _closeDrawer(context);
-                  },
-                  onLongPress: () => _showTabContextSheet(context, tab),
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(4, 7, 4, 7),
-                    child: Row(
-                      children: [
-                        // Dedicated instant Drag Handle for effortless tab repositioning!
-                        Draggable<String>(
-                          data: tab.id,
-                          feedback: dragFeedback,
-                          onDragStarted: () => HapticFeedback.lightImpact(),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 4,
-                              vertical: 4,
-                            ),
-                            child: Icon(
-                              Icons.drag_indicator_rounded,
-                              size: 15,
-                              color: scheme.onSurfaceVariant
-                                  .withValues(alpha: 0.55),
-                            ),
-                          ),
-                        ),
-                        // Crisp favicon / status badge
-                        if (!tab.isSleeping && !tab.isHomePage)
-                          SiteFavicon(
-                            url: tab.url,
-                            faviconUrl: tab.faviconUrl,
-                            fallbackText: tab.monogram,
-                            accentColor:
-                                isActive ? spaceColor : scheme.onSurface,
-                            size: 22,
-                            borderRadius: 7,
-                          )
-                        else
-                          Container(
-                            width: 22,
-                            height: 22,
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              color: isActive
-                                  ? spaceColor.withValues(alpha: 0.25)
-                                  : scheme.surface.withValues(alpha: 0.55),
-                              borderRadius: BorderRadius.circular(7),
-                            ),
-                            child: tab.isSleeping
-                                ? Icon(
-                                    Icons.bedtime_rounded,
-                                    size: 12,
-                                    color: scheme.onSurfaceVariant,
-                                  )
-                                : Icon(
-                                    Icons.home_outlined,
-                                    size: 13,
-                                    color: isActive
-                                        ? spaceColor
-                                        : scheme.onSurfaceVariant,
-                                  ),
-                          ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            tab.displayTitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight:
-                                  isActive ? FontWeight.w700 : FontWeight.w500,
-                              color: scheme.onSurface,
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () {
+                      ctrl.activateTab(tab.id);
+                      _closeDrawer(context);
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(4, 7, 4, 7),
+                      child: Row(
+                        children: [
+                          // Generous touch-target instant drag handle (0ms drag)
+                          Draggable<String>(
+                            data: tab.id,
+                            feedback: dragFeedback,
+                            onDragStarted: () => HapticFeedback.lightImpact(),
+                            child: SizedBox(
+                              width: 28,
+                              height: 32,
+                              child: Icon(
+                                Icons.drag_indicator_rounded,
+                                size: 17,
+                                color: scheme.onSurfaceVariant
+                                    .withValues(alpha: 0.65),
+                              ),
                             ),
                           ),
-                        ),
-                        if (isSplit)
-                          Padding(
-                            padding: const EdgeInsets.only(right: 2),
-                            child: Icon(Icons.splitscreen_rounded,
-                                size: 13, color: spaceColor),
+                          // Crisp favicon / status badge
+                          if (!tab.isSleeping && !tab.isHomePage)
+                            SiteFavicon(
+                              url: tab.url,
+                              faviconUrl: tab.faviconUrl,
+                              fallbackText: tab.monogram,
+                              accentColor:
+                                  isActive ? spaceColor : scheme.onSurface,
+                              size: 22,
+                              borderRadius: 7,
+                            )
+                          else
+                            Container(
+                              width: 22,
+                              height: 22,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: isActive
+                                    ? spaceColor.withValues(alpha: 0.25)
+                                    : scheme.surface.withValues(alpha: 0.55),
+                                borderRadius: BorderRadius.circular(7),
+                              ),
+                              child: tab.isSleeping
+                                  ? Icon(
+                                      Icons.bedtime_rounded,
+                                      size: 12,
+                                      color: scheme.onSurfaceVariant,
+                                    )
+                                  : Icon(
+                                      Icons.home_outlined,
+                                      size: 13,
+                                      color: isActive
+                                          ? spaceColor
+                                          : scheme.onSurfaceVariant,
+                                    ),
+                            ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              tab.displayTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: isActive
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                color: scheme.onSurface,
+                              ),
+                            ),
                           ),
-                        if (tab.hasDriftedFromPinned)
+                          if (isSplit)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 2),
+                              child: Icon(Icons.splitscreen_rounded,
+                                  size: 13, color: spaceColor),
+                            ),
+                          if (tab.hasDriftedFromPinned)
+                            InkWell(
+                              borderRadius: BorderRadius.circular(8),
+                              onTap: () {
+                                ctrl.resetPinnedTabUrl(tab.id);
+                                _closeDrawer(context);
+                              },
+                              child: Padding(
+                                padding: const EdgeInsets.all(4),
+                                child: Icon(Icons.replay_rounded,
+                                    size: 15, color: spaceColor),
+                              ),
+                            ),
                           InkWell(
                             borderRadius: BorderRadius.circular(8),
-                            onTap: () {
-                              ctrl.resetPinnedTabUrl(tab.id);
-                              _closeDrawer(context);
-                            },
+                            onTap: () => _showTabContextSheet(context, tab),
                             child: Padding(
-                              padding: const EdgeInsets.all(3),
-                              child: Icon(Icons.replay_rounded,
-                                  size: 15, color: spaceColor),
+                              padding: const EdgeInsets.all(4),
+                              child: Icon(
+                                Icons.more_horiz_rounded,
+                                size: 16,
+                                color: scheme.onSurfaceVariant
+                                    .withValues(alpha: 0.78),
+                              ),
                             ),
                           ),
-                        InkWell(
-                          borderRadius: BorderRadius.circular(8),
-                          onTap: () => _showTabContextSheet(context, tab),
-                          child: Padding(
-                            padding: const EdgeInsets.all(3),
-                            child: Icon(
-                              Icons.more_horiz_rounded,
-                              size: 15,
-                              color: scheme.onSurfaceVariant
-                                  .withValues(alpha: 0.72),
+                          InkWell(
+                            borderRadius: BorderRadius.circular(8),
+                            onTap: () => ctrl.closeTab(tab.id),
+                            child: Padding(
+                              padding: const EdgeInsets.all(4),
+                              child: Icon(
+                                Icons.close_rounded,
+                                size: 16,
+                                color: scheme.onSurfaceVariant
+                                    .withValues(alpha: 0.78),
+                              ),
                             ),
                           ),
-                        ),
-                        InkWell(
-                          borderRadius: BorderRadius.circular(8),
-                          onTap: () => ctrl.closeTab(tab.id),
-                          child: Padding(
-                            padding: const EdgeInsets.all(3),
-                            child: Icon(
-                              Icons.close_rounded,
-                              size: 15,
-                              color: scheme.onSurfaceVariant
-                                  .withValues(alpha: 0.7),
-                            ),
-                          ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 ),
               ),
             ],
           ),
+        );
+
+        // Effortless whole-row 180ms hold-and-drag reordering (no tiny target required!)
+        return LongPressDraggable<String>(
+          data: tab.id,
+          delay: const Duration(milliseconds: 180),
+          hapticFeedbackOnStart: true,
+          feedback: dragFeedback,
+          childWhenDragging: Opacity(opacity: 0.28, child: rowCard),
+          child: rowCard,
         );
       },
     );

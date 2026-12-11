@@ -187,6 +187,15 @@ class SettingsScreen extends StatelessWidget {
                     ),
                     const Divider(height: 1),
                     ListTile(
+                      leading: const Icon(Icons.cleaning_services_rounded),
+                      title: const Text('Empty Cache Only'),
+                      subtitle: const Text(
+                        'Clears cached files & images without signing you out',
+                      ),
+                      onTap: controller.clearCacheOnly,
+                    ),
+                    const Divider(height: 1),
+                    ListTile(
                       leading: const Icon(Icons.delete_outline,
                           color: Colors.redAccent),
                       title: const Text('Clear Browsing Data'),

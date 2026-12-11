@@ -288,6 +288,14 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  if (message.type === 'pullToRefresh') {
+    const tabId = sender && sender.tab ? sender.tab.id : null;
+    if (tabId !== null && tabId !== undefined) {
+      browser.tabs.reload(tabId).catch(() => {});
+    }
+    return false;
+  }
+
   if (
     message.type === 'pageMeta' ||
     message.type === 'readerState' ||

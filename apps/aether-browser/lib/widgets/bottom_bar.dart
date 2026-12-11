@@ -51,15 +51,15 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
     final isYtPro = tab.isYouTube && ctrl.settings.youtubeAppMode;
 
     final glassBorder = isYtPro
-        ? const Color(0xFFFF453A).withValues(alpha: 0.42)
+        ? const Color(0xFFFF453A).withValues(alpha: 0.55)
         : space.isPrivate
-            ? spaceColor.withValues(alpha: 0.48)
+            ? spaceColor.withValues(alpha: 0.58)
             : isDark
-                ? Colors.white.withValues(alpha: 0.14)
-                : Colors.black.withValues(alpha: 0.08);
+                ? Colors.white.withValues(alpha: 0.18)
+                : const Color(0xFF0F172A).withValues(alpha: 0.14);
 
     final glassTint = isYtPro
-        ? const Color(0xFF141115).withValues(alpha: 0.84)
+        ? const Color(0xF2141117)
         : null;
 
     return RepaintBoundary(
@@ -90,7 +90,6 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
             child: GlassSurface(
               height: 58,
               borderRadius: BorderRadius.circular(29),
-              blurSigma: 22,
               tintColor: glassTint,
               borderColor: glassBorder,
               child: Column(
@@ -182,13 +181,13 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
                     decoration: BoxDecoration(
                       gradient: LinearGradient(
                         colors: [
-                          const Color(0xFFFF453A).withValues(alpha: 0.30),
-                          const Color(0xFFFF2D55).withValues(alpha: 0.20),
+                          const Color(0xFFFF453A).withValues(alpha: 0.34),
+                          const Color(0xFFFF2D55).withValues(alpha: 0.24),
                         ],
                       ),
                       borderRadius: BorderRadius.circular(20),
                       border: Border.all(
-                        color: const Color(0xFFFF5E57).withValues(alpha: 0.55),
+                        color: const Color(0xFFFF5E57).withValues(alpha: 0.62),
                         width: 0.9,
                       ),
                     ),
@@ -236,13 +235,13 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
                   color: ctrl.youtubeSpeed != 1.0
-                      ? const Color(0xFFFF453A).withValues(alpha: 0.24)
-                      : Colors.white.withValues(alpha: 0.10),
+                      ? const Color(0xFFFF453A).withValues(alpha: 0.26)
+                      : Colors.white.withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(14),
                   border: Border.all(
                     color: ctrl.youtubeSpeed != 1.0
-                        ? const Color(0xFFFF5E57).withValues(alpha: 0.5)
-                        : Colors.white.withValues(alpha: 0.12),
+                        ? const Color(0xFFFF5E57).withValues(alpha: 0.55)
+                        : Colors.white.withValues(alpha: 0.16),
                   ),
                 ),
                 child: Text(
@@ -295,11 +294,11 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
     bool shieldOn,
   ) {
     final innerPillColor = isDark
-        ? Colors.white.withValues(alpha: 0.08)
-        : Colors.black.withValues(alpha: 0.05);
+        ? Colors.white.withValues(alpha: 0.10)
+        : const Color(0xFF0F172A).withValues(alpha: 0.065);
     final innerPillBorder = isDark
-        ? Colors.white.withValues(alpha: 0.11)
-        : Colors.black.withValues(alpha: 0.06);
+        ? Colors.white.withValues(alpha: 0.15)
+        : const Color(0xFF0F172A).withValues(alpha: 0.11);
 
     final showSubtitle = !tab.isHomePage &&
         tab.displayTitle.isNotEmpty &&
@@ -463,20 +462,29 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
                               ),
                       ),
                       if (!tab.isHomePage)
-                        GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: () {
-                            HapticFeedback.selectionClick();
-                            ctrl.reloadOrStop();
-                          },
-                          child: Padding(
-                            padding: const EdgeInsets.all(5),
-                            child: Icon(
-                              tab.isLoading
-                                  ? Icons.close_rounded
-                                  : Icons.refresh_rounded,
-                              size: 16.5,
-                              color: scheme.onSurfaceVariant,
+                        Tooltip(
+                          message: tab.isLoading
+                              ? 'Stop'
+                              : 'Reload (hold for Empty Cache & Hard Reload)',
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () {
+                              HapticFeedback.selectionClick();
+                              ctrl.reloadOrStop();
+                            },
+                            onLongPress: () {
+                              HapticFeedback.mediumImpact();
+                              ctrl.emptyCacheAndReload();
+                            },
+                            child: Padding(
+                              padding: const EdgeInsets.all(5),
+                              child: Icon(
+                                tab.isLoading
+                                    ? Icons.close_rounded
+                                    : Icons.refresh_rounded,
+                                size: 17,
+                                color: scheme.onSurface.withValues(alpha: 0.78),
+                              ),
                             ),
                           ),
                         ),

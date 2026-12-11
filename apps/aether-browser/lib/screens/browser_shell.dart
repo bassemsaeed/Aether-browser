@@ -6,6 +6,7 @@ import '../widgets/bottom_bar.dart';
 import '../widgets/gecko_viewport.dart';
 import '../widgets/glass_surface.dart';
 import '../widgets/shield_boost_sheet.dart';
+import '../widgets/site_favicon.dart';
 import '../widgets/zen_sidebar_drawer.dart';
 import 'extensions_screen.dart';
 import 'library_screen.dart';
@@ -25,11 +26,14 @@ class BrowserShell extends StatefulWidget {
 
 class _BrowserShellState extends State<BrowserShell> {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
+  // Stable key ensures primary GeckoViewport is NEVER destroyed/recreated on PiP transitions.
+  final GlobalKey _primaryGeckoKey = GlobalKey();
   bool _omniboxOpen = false;
   final TextEditingController _findCtrl = TextEditingController();
   String? _shownPromptId;
   String? _shownInstallId;
   PageContextMenuEvent? _shownContextMenu;
+  Brightness? _lastStatusBrightness;
 
   @override
   void initState() {
@@ -42,6 +46,29 @@ class _BrowserShellState extends State<BrowserShell> {
     widget.controller.removeListener(_handleControllerAlerts);
     _findCtrl.dispose();
     super.dispose();
+  }
+
+  Color? _parseHexColor(String hex) {
+    final clean = hex.trim().replaceFirst('#', '');
+    if (clean.length == 6) {
+      final val = int.tryParse('FF$clean', radix: 16);
+      if (val != null) return Color(val);
+    } else if (clean.length == 8) {
+      final val = int.tryParse(clean, radix: 16);
+      if (val != null) return Color(val);
+    }
+    return null;
+  }
+
+  void _syncSystemBarContrast(Brightness topBarBrightness) {
+    if (_lastStatusBrightness == topBarBrightness) return;
+    _lastStatusBrightness = topBarBrightness;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      SystemChrome.setSystemUIOverlayStyle(
+        AetherTheme.overlayStyle(topBarBrightness),
+      );
+    });
   }
 
   void _handleControllerAlerts() {
@@ -93,12 +120,10 @@ class _BrowserShellState extends State<BrowserShell> {
 
   void _openOmnibox() {
     setState(() => _omniboxOpen = true);
-    widget.controller.setEngineOverlayHidden(true);
   }
 
   void _closeOmnibox() {
     setState(() => _omniboxOpen = false);
-    widget.controller.setEngineOverlayHidden(false);
   }
 
   void _openTabStudio() =>
@@ -166,23 +191,24 @@ class _BrowserShellState extends State<BrowserShell> {
 
         final tab = ctrl.activeTab;
         final theme = Theme.of(context);
+        final isDark = theme.brightness == Brightness.dark;
         final bg = theme.scaffoldBackgroundColor;
         final spaceLocked = ctrl.isSpaceCurrentlyLocked(ctrl.activeSpace);
+        final isPip = ctrl.isInPipMode;
 
-        // Pure Android Picture-in-Picture mode: crisp video-only surface with zero chrome
-        if (ctrl.isInPipMode) {
-          return const Scaffold(
-            backgroundColor: Colors.black,
-            body: RepaintBoundary(
-              child: GeckoViewport(
-                slot: 'primary',
-                backgroundColor: Colors.black,
-              ),
-            ),
-          );
-        }
+        // Seamlessly fuse Android status bar with live webpage's top background color
+        final pageTopColor = (!isPip && !tab.isHomePage && !spaceLocked)
+            ? _parseHexColor(tab.themeColorHex)
+            : null;
+        final effectiveTopColor = isPip
+            ? Colors.black
+            : (pageTopColor ?? bg);
+        final topBarBrightness =
+            ThemeData.estimateBrightnessForColor(effectiveTopColor);
+        _syncSystemBarContrast(topBarBrightness);
 
-        final showWebSurface = !tab.isHomePage && !_omniboxOpen && !spaceLocked;
+        final showWebSurface =
+            isPip || (!tab.isHomePage && !spaceLocked && !ctrl.engineOverlayHidden);
         final sidebar = ZenSidebarDrawer(
           controller: ctrl,
           onOpenExtensions: _openExtensions,
@@ -191,14 +217,19 @@ class _BrowserShellState extends State<BrowserShell> {
           onOpenFullTabGrid: _openTabStudio,
         );
 
-        final hideBar = _omniboxOpen ||
+        final hideBar = isPip ||
+            _omniboxOpen ||
             ctrl.isFullScreen ||
             spaceLocked ||
             (!tab.isHomePage &&
                 (ctrl.bottomBarHidden || ctrl.settings.compactMode));
 
+        final topInset = MediaQuery.of(context).padding.top;
+        final showTopStatusStrip =
+            !isPip && !ctrl.isFullScreen && !ctrl.findBarOpen && !tab.isHomePage && !spaceLocked;
+
         return AnnotatedRegion<SystemUiOverlayStyle>(
-          value: AetherTheme.overlayStyle(theme.brightness),
+          value: AetherTheme.overlayStyle(topBarBrightness),
           child: PopScope(
             canPop: false,
             onPopInvokedWithResult: (didPop, _) async {
@@ -227,15 +258,15 @@ class _BrowserShellState extends State<BrowserShell> {
             },
             child: Scaffold(
               key: _scaffoldKey,
+              backgroundColor: isPip ? Colors.black : bg,
               resizeToAvoidBottomInset: true,
-              drawer: ctrl.settings.sidebarOnRight ? null : sidebar,
-              endDrawer: ctrl.settings.sidebarOnRight ? sidebar : null,
-              drawerEdgeDragWidth: 32,
-              onDrawerChanged: (open) => ctrl.setEngineOverlayHidden(open),
-              onEndDrawerChanged: (open) => ctrl.setEngineOverlayHidden(open),
+              drawer: isPip || ctrl.settings.sidebarOnRight ? null : sidebar,
+              endDrawer: isPip || !ctrl.settings.sidebarOnRight ? null : sidebar,
+              drawerScrimColor: Colors.black.withValues(alpha: 0.34),
+              drawerEdgeDragWidth: 28,
               body: Column(
                 children: [
-                  if (ctrl.findBarOpen && !tab.isHomePage && !spaceLocked)
+                  if (!isPip && ctrl.findBarOpen && !tab.isHomePage && !spaceLocked)
                     _buildFindBar(context, ctrl),
 
                   Expanded(
@@ -243,30 +274,41 @@ class _BrowserShellState extends State<BrowserShell> {
                       fit: StackFit.expand,
                       children: [
                         // Primary Viewport, Locked Space Shield, or True Zen Split View
-                        if (spaceLocked)
+                        if (!isPip && spaceLocked)
                           _buildLockedWorkspaceScreen(context, ctrl)
-                        else if (ctrl.isSplitViewActive)
+                        else if (!isPip && ctrl.isSplitViewActive)
                           _buildSplitViewWorkspace(context, ctrl, bg)
                         else
                           Stack(
                             fit: StackFit.expand,
                             children: [
-                              // SafeArea keeps web pages cleanly below Android status bar
+                              // Persistent GeckoViewport — NEVER unmounted on PiP or drawer open!
                               Offstage(
-                                offstage:
-                                    !showWebSurface || ctrl.engineOverlayHidden,
-                                child: SafeArea(
-                                  top: !ctrl.isFullScreen && !ctrl.findBarOpen,
-                                  bottom: false,
-                                  child: RepaintBoundary(
-                                    child: GeckoViewport(
-                                      slot: 'primary',
-                                      backgroundColor: bg,
+                                offstage: !showWebSurface,
+                                child: Column(
+                                  children: [
+                                    if (showTopStatusStrip && topInset > 0)
+                                      AnimatedContainer(
+                                        duration:
+                                            const Duration(milliseconds: 180),
+                                        height: topInset,
+                                        width: double.infinity,
+                                        color: effectiveTopColor,
+                                      ),
+                                    Expanded(
+                                      child: RepaintBoundary(
+                                        child: GeckoViewport(
+                                          key: _primaryGeckoKey,
+                                          slot: 'primary',
+                                          backgroundColor:
+                                              isPip ? Colors.black : bg,
+                                        ),
+                                      ),
                                     ),
-                                  ),
+                                  ],
                                 ),
                               ),
-                              if (tab.isHomePage)
+                              if (!isPip && tab.isHomePage)
                                 NewTabPage(
                                   controller: ctrl,
                                   onOpenOmnibox: _openOmnibox,
@@ -279,12 +321,13 @@ class _BrowserShellState extends State<BrowserShell> {
                           ),
 
                         // Subtle Mid-Screen Zen Sidebar Pull Handle (avoids Android edge-back conflict)
-                        if (!_omniboxOpen &&
+                        if (!isPip &&
+                            !_omniboxOpen &&
                             !ctrl.isFullScreen &&
                             !ctrl.isGlanceOpen)
                           _buildSidebarPullHandle(context, ctrl),
 
-                        // Zen Frosted Glass Bottom Capsule Bar (or YouTube Native Pro Bar)
+                        // Zen Layered Glass Bottom Capsule Bar (or YouTube Native Pro Bar)
                         if (!hideBar)
                           Positioned(
                             left: 0,
@@ -300,8 +343,9 @@ class _BrowserShellState extends State<BrowserShell> {
                             ),
                           ),
 
-                        // Compact Mode / Auto-hidden Frosted Glass Reveal Pill
+                        // High-Contrast Compact Mode / Auto-hidden Reveal Pill
                         if (hideBar &&
+                            !isPip &&
                             !spaceLocked &&
                             !_omniboxOpen &&
                             !ctrl.isFullScreen &&
@@ -309,47 +353,82 @@ class _BrowserShellState extends State<BrowserShell> {
                           Positioned(
                             left: 0,
                             right: 0,
-                            bottom: MediaQuery.of(context).padding.bottom + 10,
+                            bottom: MediaQuery.of(context).padding.bottom + 12,
                             child: Center(
                               child: GestureDetector(
                                 onTap: () {
+                                  HapticFeedback.selectionClick();
                                   if (ctrl.settings.compactMode) {
-                                    _openZenSidebar();
+                                    _openOmnibox();
                                   } else {
                                     ctrl.setBottomBarHidden(false);
                                   }
                                 },
-                                onLongPress: () => ctrl.toggleCompactMode(),
+                                onLongPress: () {
+                                  HapticFeedback.mediumImpact();
+                                  ctrl.toggleCompactMode();
+                                },
                                 child: GlassSurface(
-                                  borderRadius: BorderRadius.circular(20),
-                                  blurSigma: 18,
-                                  borderColor:
-                                      Color(ctrl.activeSpace.colorValue)
-                                          .withValues(alpha: 0.45),
+                                  borderRadius: BorderRadius.circular(22),
+                                  tintColor: isDark
+                                      ? const Color(0xF5151924)
+                                      : const Color(0xF7111827),
+                                  borderColor: isDark
+                                      ? Colors.white.withValues(alpha: 0.24)
+                                      : Colors.white.withValues(alpha: 0.18),
                                   padding: const EdgeInsets.symmetric(
-                                    horizontal: 15,
-                                    vertical: 7,
+                                    horizontal: 14,
+                                    vertical: 8,
                                   ),
                                   child: Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
-                                      Container(
-                                        width: 6,
-                                        height: 6,
-                                        decoration: BoxDecoration(
-                                          color: Color(
-                                              ctrl.activeSpace.colorValue),
-                                          shape: BoxShape.circle,
+                                      if (!tab.isHomePage)
+                                        Padding(
+                                          padding:
+                                              const EdgeInsets.only(right: 7),
+                                          child: SiteFavicon(
+                                            url: tab.url,
+                                            faviconUrl: tab.faviconUrl,
+                                            fallbackText: tab.monogram,
+                                            accentColor: Color(
+                                                ctrl.activeSpace.colorValue),
+                                            size: 16,
+                                            borderRadius: 5,
+                                          ),
+                                        )
+                                      else
+                                        Container(
+                                          width: 7,
+                                          height: 7,
+                                          margin:
+                                              const EdgeInsets.only(right: 7),
+                                          decoration: BoxDecoration(
+                                            color: Color(
+                                                ctrl.activeSpace.colorValue),
+                                            shape: BoxShape.circle,
+                                          ),
+                                        ),
+                                      ConstrainedBox(
+                                        constraints:
+                                            const BoxConstraints(maxWidth: 190),
+                                        child: Text(
+                                          tab.displayHost,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w700,
+                                            letterSpacing: -0.1,
+                                            color: Colors.white,
+                                          ),
                                         ),
                                       ),
-                                      const SizedBox(width: 7),
-                                      Text(
-                                        tab.displayHost,
-                                        style: TextStyle(
-                                          fontSize: 11.5,
-                                          fontWeight: FontWeight.w700,
-                                          color: theme.colorScheme.onSurface,
-                                        ),
+                                      const SizedBox(width: 5),
+                                      const Icon(
+                                        Icons.keyboard_arrow_up_rounded,
+                                        size: 15,
+                                        color: Colors.white70,
                                       ),
                                     ],
                                   ),
@@ -359,38 +438,40 @@ class _BrowserShellState extends State<BrowserShell> {
                           ),
 
                         // Zen Glance Floating Preview Modal
-                        if (ctrl.isGlanceOpen)
+                        if (!isPip && ctrl.isGlanceOpen)
                           _buildZenGlanceModal(context, ctrl, bg),
 
                         // Zen Floating Spotlight / Command URL Bar
-                        if (_omniboxOpen)
+                        if (!isPip && _omniboxOpen)
                           OmniboxOverlay(
                             controller: ctrl,
                             onClose: _closeOmnibox,
                             onCommand: _handleSlashCommand,
                           ),
 
-                        // Transient Frosted Glass Status Pill
-                        if (ctrl.statusBanner != null)
+                        // Transient Status Pill
+                        if (!isPip && ctrl.statusBanner != null)
                           Positioned(
-                            top: MediaQuery.of(context).padding.top + 10,
+                            top: topInset + 10,
                             left: 20,
                             right: 20,
                             child: IgnorePointer(
                               child: Center(
                                 child: GlassSurface(
                                   borderRadius: BorderRadius.circular(24),
-                                  blurSigma: 18,
+                                  tintColor: const Color(0xF5151924),
+                                  borderColor:
+                                      Colors.white.withValues(alpha: 0.20),
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 16,
                                     vertical: 9,
                                   ),
                                   child: Text(
                                     ctrl.statusBanner!,
-                                    style: TextStyle(
+                                    style: const TextStyle(
                                       fontSize: 12.5,
                                       fontWeight: FontWeight.w600,
-                                      color: theme.colorScheme.onSurface,
+                                      color: Colors.white,
                                     ),
                                   ),
                                 ),
@@ -815,12 +896,11 @@ class _BrowserShellState extends State<BrowserShell> {
 
   void _showShieldSheet(BuildContext context) {
     final ctrl = widget.controller;
-    ctrl.setEngineOverlayHidden(true);
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       builder: (_) => ShieldBoostSheet(controller: ctrl),
-    ).whenComplete(() => ctrl.setEngineOverlayHidden(false));
+    );
   }
 
   void _showMenuSheet(BuildContext context) {
@@ -828,7 +908,6 @@ class _BrowserShellState extends State<BrowserShell> {
     final tab = ctrl.activeTab;
     final bookmarked = ctrl.isBookmarked(tab.url);
 
-    ctrl.setEngineOverlayHidden(true);
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -860,6 +939,17 @@ class _BrowserShellState extends State<BrowserShell> {
                     },
                   ),
                   _QuickActionTile(
+                    icon: tab.isLoading
+                        ? Icons.close_rounded
+                        : Icons.refresh_rounded,
+                    label: tab.isLoading ? 'Stop' : 'Reload',
+                    enabled: !tab.isHomePage,
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      ctrl.reloadOrStop();
+                    },
+                  ),
+                  _QuickActionTile(
                     icon: bookmarked
                         ? Icons.star_rounded
                         : Icons.star_outline_rounded,
@@ -868,17 +958,6 @@ class _BrowserShellState extends State<BrowserShell> {
                     onTap: () {
                       Navigator.pop(ctx);
                       ctrl.toggleBookmarkForActiveTab();
-                    },
-                  ),
-                  _QuickActionTile(
-                    icon: Icons.link_rounded,
-                    label: 'Clean URL',
-                    enabled: !tab.isHomePage,
-                    onTap: () {
-                      final cleaned = ctrl.cleanUrl(tab.url);
-                      Clipboard.setData(ClipboardData(text: cleaned));
-                      Navigator.pop(ctx);
-                      ctrl.showBanner('Copied clean URL (trackers stripped)');
                     },
                   ),
                   _QuickActionTile(
@@ -896,6 +975,34 @@ class _BrowserShellState extends State<BrowserShell> {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
+                  if (!tab.isHomePage) ...[
+                    _MenuChip(
+                      icon: Icons.sync_rounded,
+                      label: 'Hard Reload',
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        ctrl.emptyCacheAndReload();
+                      },
+                    ),
+                    _MenuChip(
+                      icon: Icons.link_rounded,
+                      label: 'Clean URL',
+                      onTap: () {
+                        final cleaned = ctrl.cleanUrl(tab.url);
+                        Clipboard.setData(ClipboardData(text: cleaned));
+                        Navigator.pop(ctx);
+                        ctrl.showBanner('Copied clean URL (trackers stripped)');
+                      },
+                    ),
+                  ],
+                  _MenuChip(
+                    icon: Icons.cleaning_services_rounded,
+                    label: 'Empty Cache',
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      ctrl.clearCacheOnly();
+                    },
+                  ),
                   _MenuChip(
                     icon: Icons.splitscreen_rounded,
                     label: ctrl.isSplitViewActive ? 'Close Split' : 'Split View',
@@ -1003,7 +1110,7 @@ class _BrowserShellState extends State<BrowserShell> {
           ),
         ),
       ),
-    ).whenComplete(() => ctrl.setEngineOverlayHidden(false));
+    );
   }
 
   void _showSplitTabPicker(BuildContext context) {

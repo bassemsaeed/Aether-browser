@@ -135,6 +135,9 @@ class GeckoEngineController(
         private set
     private var backgroundPlayEnabled: Boolean = true
     private var autoPipEnabled: Boolean = true
+    @Volatile private var isInPipMode: Boolean = false
+    @Volatile private var wasPlayingBeforePip: Boolean = false
+    @Volatile private var userPausedInPip: Boolean = false
 
     init {
         setupExtensionController()
@@ -159,13 +162,82 @@ class GeckoEngineController(
             activeMediaSession != null
     }
 
+    fun prepareForPip() {
+        wasPlayingBeforePip = isMediaPlaying || activeMediaSession != null
+        userPausedInPip = false
+        val session = activeMediaGeckoSession ?: activeTabId?.let { sessions[it]?.session }
+        session?.let { s ->
+            try {
+                s.sessionPictureInPicture.setKeepActive(true)
+                s.setActive(true)
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun postYoutubeCmd(cmd: String, value: Any? = null, seconds: Int? = null) {
+        val port = coreExtensionPort ?: return
+        val msg = JSONObject().apply {
+            put("type", "youtubeCmd")
+            put("cmd", cmd)
+            if (value != null) put("value", value)
+            if (seconds != null) put("seconds", seconds)
+        }
+        try {
+            port.postMessage(msg)
+        } catch (_: Exception) {}
+    }
+
     fun onPipModeChanged(isInPip: Boolean) {
+        isInPipMode = isInPip
         emitEvent(mapOf("type" to "pipChanged", "active" to isInPip))
         val msg = JSONObject().apply {
             put("type", "pipMode")
             put("active", isInPip)
         }
         coreExtensionPort?.postMessage(msg)
+
+        val session = activeMediaGeckoSession ?: activeTabId?.let { sessions[it]?.session }
+        if (isInPip) {
+            userPausedInPip = false
+            val shouldResume = wasPlayingBeforePip || isMediaPlaying
+            session?.let { s ->
+                try {
+                    s.sessionPictureInPicture.setKeepActive(true)
+                    s.setActive(true)
+                    s.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+                } catch (_: Exception) {}
+            }
+            if (shouldResume) {
+                for (delayMs in longArrayOf(120L, 420L, 900L)) {
+                    mainHandler.postDelayed({
+                        if (isInPipMode && !userPausedInPip) {
+                            session?.let { s ->
+                                try {
+                                    s.sessionPictureInPicture.setKeepActive(true)
+                                    s.setActive(true)
+                                } catch (_: Exception) {}
+                            }
+                            if (!isMediaPlaying) {
+                                activeMediaSession?.play()
+                                postYoutubeCmd("ensurePlay")
+                            }
+                        }
+                    }, delayMs)
+                }
+            }
+        } else {
+            userPausedInPip = false
+            wasPlayingBeforePip = false
+            session?.let { s ->
+                try {
+                    if (!isMediaPlaying || !backgroundPlayEnabled) {
+                        s.sessionPictureInPicture.setKeepActive(false)
+                    }
+                    s.setActive(true)
+                    s.setFocused(true)
+                } catch (_: Exception) {}
+            }
+        }
     }
 
     fun handleMediaControl(cmd: String) {
@@ -178,34 +250,44 @@ class GeckoEngineController(
 
         when (cmd) {
             "togglePlayPause" -> {
-                if (isMediaPlaying) ms?.pause() else ms?.play()
+                if (isMediaPlaying) {
+                    userPausedInPip = true
+                    ms?.pause()
+                    if (isYouTube) postYoutubeCmd("pause")
+                } else {
+                    userPausedInPip = false
+                    ms?.play()
+                    if (isYouTube) postYoutubeCmd("play")
+                }
             }
-            "play" -> ms?.play()
-            "pause" -> ms?.pause()
+            "play" -> {
+                userPausedInPip = false
+                ms?.play()
+                if (isYouTube) postYoutubeCmd("play")
+            }
+            "pause" -> {
+                userPausedInPip = true
+                ms?.pause()
+                if (isYouTube) postYoutubeCmd("pause")
+            }
             "seekBack" -> {
                 if (isYouTube && coreExtensionPort != null) {
-                    coreExtensionPort?.postMessage(JSONObject().apply {
-                        put("type", "youtubeCmd")
-                        put("cmd", "seekBy")
-                        put("seconds", -10)
-                    })
+                    postYoutubeCmd("seekBy", seconds = -10)
                 } else {
                     ms?.seekBackward()
                 }
             }
             "seekForward" -> {
                 if (isYouTube && coreExtensionPort != null) {
-                    coreExtensionPort?.postMessage(JSONObject().apply {
-                        put("type", "youtubeCmd")
-                        put("cmd", "seekBy")
-                        put("seconds", 10)
-                    })
+                    postYoutubeCmd("seekBy", seconds = 10)
                 } else {
                     ms?.seekForward()
                 }
             }
             "stop" -> {
+                userPausedInPip = true
                 ms?.pause()
+                if (isYouTube) postYoutubeCmd("pause")
                 activeMediaGeckoSession?.sessionPictureInPicture?.setKeepActive(false)
                 isMediaPlaying = false
                 MediaPlaybackService.stopService(appContext)
@@ -1391,7 +1473,9 @@ class GeckoEngineController(
             }
 
             override fun onPause(session: GeckoSession, mediaSession: MediaSession) {
-                session.sessionPictureInPicture.setKeepActive(false)
+                if (!isInPipMode) {
+                    session.sessionPictureInPicture.setKeepActive(false)
+                }
                 if (activeMediaSession === mediaSession) {
                     isMediaPlaying = false
                     if (backgroundPlayEnabled) {
@@ -1402,7 +1486,11 @@ class GeckoEngineController(
                             false
                         )
                     }
-                    pipHost?.updateAutoPip(false, videoAspectWidth, videoAspectHeight)
+                    pipHost?.updateAutoPip(
+                        if (isInPipMode) autoPipEnabled else false,
+                        videoAspectWidth,
+                        videoAspectHeight
+                    )
                     emitEvent(mapOf("type" to "mediaState", "playing" to false, "title" to mediaTitle))
                 }
             }

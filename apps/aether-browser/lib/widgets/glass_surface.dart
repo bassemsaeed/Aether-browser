@@ -1,9 +1,10 @@
 import 'dart:ui';
 import 'package:material_ui/material_ui.dart';
 
-/// Refined, zero-slop Apple/Zen Frosted Glass surface.
-/// Adapts seamlessly across Zen Dark, Pure OLED Black, and Crisp Light themes
-/// with subtle specular top highlights and hairline glass borders.
+/// Refined, 60/120fps Apple/Zen layered glass surface.
+/// Uses zero-readback specular gradients and dual-contrast hairline borders by default
+/// so animations over live GeckoView and scrolling grids stay silky smooth while
+/// maintaining unmistakable visibility on pure white, pure black, and colorful pages.
 class GlassSurface extends StatelessWidget {
   const GlassSurface({
     super.key,
@@ -12,8 +13,8 @@ class GlassSurface extends StatelessWidget {
     this.padding,
     this.height,
     this.width,
-    this.blurSigma = 18,
-    this.enableBlur = true,
+    this.blurSigma = 12,
+    this.enableBlur = false,
     this.tintColor,
     this.borderColor,
     this.elevationShadow = true,
@@ -37,25 +38,26 @@ class GlassSurface extends StatelessWidget {
     final isDark = theme.brightness == Brightness.dark;
     final isOled = isDark && theme.scaffoldBackgroundColor == Colors.black;
 
+    // High-contrast, smooth translucent fills that stay legible on both #FFF and #000 sites
     final baseFill = tintColor ??
         (isDark
             ? (isOled
-                ? const Color(0xFF0A0C10).withValues(alpha: 0.78)
-                : const Color(0xFF151924).withValues(alpha: 0.76))
-            : Colors.white.withValues(alpha: 0.78));
+                ? const Color(0xF20D1017)
+                : const Color(0xF0171C28))
+            : const Color(0xF5FFFFFF));
 
     final topSheen = isDark
-        ? Colors.white.withValues(alpha: isOled ? 0.08 : 0.11)
-        : Colors.white.withValues(alpha: 0.72);
+        ? Colors.white.withValues(alpha: isOled ? 0.09 : 0.11)
+        : Colors.white.withValues(alpha: 0.90);
 
     final bottomSheen = isDark
-        ? Colors.white.withValues(alpha: 0.02)
-        : scheme.surfaceContainerHighest.withValues(alpha: 0.22);
+        ? Colors.black.withValues(alpha: 0.16)
+        : scheme.surfaceContainerHighest.withValues(alpha: 0.35);
 
     final edgeColor = borderColor ??
         (isDark
-            ? Colors.white.withValues(alpha: isOled ? 0.12 : 0.14)
-            : Colors.black.withValues(alpha: 0.08));
+            ? Colors.white.withValues(alpha: isOled ? 0.18 : 0.17)
+            : const Color(0xFF0F172A).withValues(alpha: 0.14));
 
     final body = Container(
       width: width,
@@ -68,9 +70,9 @@ class GlassSurface extends StatelessWidget {
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
           colors: [topSheen, Colors.transparent, bottomSheen],
-          stops: const [0.0, 0.38, 1.0],
+          stops: const [0.0, 0.36, 1.0],
         ),
-        border: Border.all(color: edgeColor, width: 0.9),
+        border: Border.all(color: edgeColor, width: 1.05),
       ),
       child: Material(
         type: MaterialType.transparency,
@@ -84,10 +86,15 @@ class GlassSurface extends StatelessWidget {
         boxShadow: elevationShadow
             ? [
                 BoxShadow(
-                  color: Colors.black.withValues(alpha: isDark ? 0.36 : 0.10),
-                  blurRadius: isDark ? 24 : 20,
-                  spreadRadius: -2,
-                  offset: const Offset(0, 8),
+                  color: Colors.black.withValues(alpha: isDark ? 0.45 : 0.14),
+                  blurRadius: isDark ? 20 : 18,
+                  spreadRadius: -1,
+                  offset: const Offset(0, 6),
+                ),
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: isDark ? 0.22 : 0.06),
+                  blurRadius: 4,
+                  offset: const Offset(0, 1),
                 ),
               ]
             : null,
