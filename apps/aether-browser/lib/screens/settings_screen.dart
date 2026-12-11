@@ -176,6 +176,46 @@ class SettingsScreen extends StatelessWidget {
                           controller.updateSettings(s.copyWith(httpsOnly: v)),
                     ),
                     const Divider(height: 1),
+                    ListTile(
+                      leading: const Icon(Icons.dns_rounded),
+                      title: const Text('Encrypted DNS (DoH)'),
+                      subtitle: const Text(
+                        'Faster private DNS lookups via Gecko TRR',
+                      ),
+                      trailing: DropdownButton<String>(
+                        value: {'cloudflare', 'quad9', 'adguard', 'off'}
+                                .contains(s.dohProvider)
+                            ? s.dohProvider
+                            : 'cloudflare',
+                        underline: const SizedBox.shrink(),
+                        items: const [
+                          DropdownMenuItem(
+                            value: 'cloudflare',
+                            child: Text('Cloudflare'),
+                          ),
+                          DropdownMenuItem(
+                            value: 'quad9',
+                            child: Text('Quad9'),
+                          ),
+                          DropdownMenuItem(
+                            value: 'adguard',
+                            child: Text('AdGuard'),
+                          ),
+                          DropdownMenuItem(
+                            value: 'off',
+                            child: Text('Off'),
+                          ),
+                        ],
+                        onChanged: (v) {
+                          if (v != null) {
+                            controller.updateSettings(
+                              s.copyWith(dohProvider: v),
+                            );
+                          }
+                        },
+                      ),
+                    ),
+                    const Divider(height: 1),
                     SwitchListTile(
                       secondary: const Icon(Icons.link_off_rounded),
                       title: const Text('Copy Clean URLs'),

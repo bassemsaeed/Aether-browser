@@ -62,6 +62,7 @@ kotlin {
 
 dependencies {
     implementation("org.mozilla.geckoview:geckoview:162.0.20261204170453")
+    implementation("androidx.lifecycle:lifecycle-process:2.11.0")
 }
 
 flutter {

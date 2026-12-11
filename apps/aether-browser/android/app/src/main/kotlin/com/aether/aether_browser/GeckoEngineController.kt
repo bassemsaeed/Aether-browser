@@ -1,21 +1,32 @@
 package com.aether.aether_browser
 
 import android.app.DownloadManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.database.Cursor
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.util.Log
 import android.view.View
 import android.webkit.URLUtil
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONArray
 import org.json.JSONObject
+import org.mozilla.gecko.GeckoNetworkManager
+import org.mozilla.gecko.GeckoThread
 import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.ContentBlocking
 import org.mozilla.geckoview.GeckoResult
@@ -29,8 +40,11 @@ import org.mozilla.geckoview.StorageController
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebExtensionController
 import org.mozilla.geckoview.WebResponse
+import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 class GeckoEngineController(
     private val appContext: Context,
@@ -65,7 +79,7 @@ class GeckoEngineController(
                         .queryParameterStrippingPrivateBrowsingEnabled(true)
                         .build()
 
-                    val runtimeSettings = GeckoRuntimeSettings.Builder()
+                    val settingsBuilder = GeckoRuntimeSettings.Builder()
                         .contentBlocking(cbSettings)
                         .extensionsProcessEnabled(true)
                         .extensionsWebAPIEnabled(true)
@@ -73,14 +87,23 @@ class GeckoEngineController(
                         .lowMemoryDetection(true)
                         .webFontsEnabled(true)
                         .aboutConfigEnabled(true)
+                        .glMsaaLevel(0)
+                        .largeKeepaliveFactor(3)
                         .allowInsecureConnections(GeckoRuntimeSettings.HTTPS_ONLY)
                         .preferredColorScheme(GeckoRuntimeSettings.COLOR_SCHEME_DARK)
                         .consoleOutput(false)
-                        .build()
 
-                    GeckoRuntime.create(context.applicationContext, runtimeSettings).also { rt ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        settingsBuilder.appZygoteProcessEnabled(true)
+                    }
+
+                    GeckoRuntime.create(context.applicationContext, settingsBuilder.build()).also { rt ->
                         rt.settings.setFetchPriorityEnabled(true)
                         rt.settings.setParallelMarkingEnabled(true)
+                        // Preallocate content process while Start Page renders (eliminates cold-load lag!)
+                        try {
+                            rt.warmUp()
+                        } catch (_: Exception) {}
                         sharedRuntime = rt
                     }
                 }
@@ -100,6 +123,7 @@ class GeckoEngineController(
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioExecutor = Executors.newSingleThreadExecutor()
     private val runtime: GeckoRuntime = getOrCreateRuntime(appContext)
     private val sessions = ConcurrentHashMap<String, ManagedSession>()
     private val geckoViews = ConcurrentHashMap<String, GeckoView>()
@@ -121,13 +145,17 @@ class GeckoEngineController(
     private var isViewportVisible: Boolean = true
     private var viewportBgColor: Int = 0xFF0C0E14.toInt()
 
-    // Media & PiP state (YouTube Pro Background Play + Auto-PiP)
+    // Media & PiP state (YouTube Pro Background Play + Continuous PiP)
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private var audioFocusRequest: AudioFocusRequest? = null
     private var activeMediaSession: MediaSession? = null
     private var activeMediaGeckoSession: GeckoSession? = null
     private var activeMediaTabId: String? = null
     private var mediaTitle: String = ""
     private var mediaArtist: String = ""
     @Volatile var isMediaPlaying: Boolean = false
+        private set
+    @Volatile var isMediaMuted: Boolean = false
         private set
     @Volatile var videoAspectWidth: Int = 16
         private set
@@ -139,7 +167,23 @@ class GeckoEngineController(
     @Volatile private var wasPlayingBeforePip: Boolean = false
     @Volatile private var userPausedInPip: Boolean = false
 
+    // Registered AFTER GeckoRuntime.create() so onPause() runs right after
+    // GeckoRuntime$LifecycleListener.onPause() — preventing GeckoThread.onPause()
+    // from freezing YouTube video decoding & network ~700ms after entering PiP!
+    private val processLifecycleObserver = object : DefaultLifecycleObserver {
+        override fun onPause(owner: LifecycleOwner) {
+            if (isInPipMode || (backgroundPlayEnabled && isMediaPlaying)) {
+                keepGeckoAliveForPip()
+            }
+        }
+    }
+
     init {
+        mainHandler.post {
+            try {
+                ProcessLifecycleOwner.get().lifecycle.addObserver(processLifecycleObserver)
+            } catch (_: Exception) {}
+        }
         setupExtensionController()
         installCoreBuiltInExtension()
         MediaPlaybackService.controlCallback = { cmd ->
@@ -148,10 +192,88 @@ class GeckoEngineController(
     }
 
     fun dispose() {
+        mainHandler.post {
+            try {
+                ProcessLifecycleOwner.get().lifecycle.removeObserver(processLifecycleObserver)
+            } catch (_: Exception) {}
+        }
+        abandonMediaAudioFocus()
         MediaPlaybackService.controlCallback = null
         pipHost = null
         eventSink = null
         mainHandler.removeCallbacksAndMessages(null)
+    }
+
+    private fun requestMediaAudioFocus() {
+        val am = audioManager ?: return
+        try {
+            if (audioFocusRequest == null) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build()
+                audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setWillPauseWhenDucked(false)
+                    .setOnAudioFocusChangeListener { change ->
+                        when (change) {
+                            AudioManager.AUDIOFOCUS_LOSS -> {
+                                activeMediaSession?.notifySystemAudioFocusChange(
+                                    MediaSession.SYSTEM_AUDIO_FOCUS_PERMANENT_LOSS
+                                )
+                            }
+                            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                                activeMediaSession?.notifySystemAudioFocusChange(
+                                    MediaSession.SYSTEM_AUDIO_FOCUS_TRANSIENT_LOSS
+                                )
+                            }
+                            AudioManager.AUDIOFOCUS_GAIN -> {
+                                activeMediaSession?.notifySystemAudioFocusChange(
+                                    MediaSession.SYSTEM_AUDIO_FOCUS_GAIN
+                                )
+                            }
+                        }
+                    }
+                    .build()
+            }
+            audioFocusRequest?.let { am.requestAudioFocus(it) }
+            activeMediaSession?.notifySystemAudioFocusChange(MediaSession.SYSTEM_AUDIO_FOCUS_GAIN)
+        } catch (_: Exception) {}
+    }
+
+    private fun abandonMediaAudioFocus() {
+        try {
+            audioFocusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * Counteracts GeckoRuntime$LifecycleListener.onPause() when entering Android PiP
+     * or playing background media so GeckoThread & GeckoNetworkManager stay running.
+     */
+    fun keepGeckoAliveForPip() {
+        if (!isInPipMode && !(backgroundPlayEnabled && isMediaPlaying)) return
+        try {
+            GeckoNetworkManager.getInstance().start(appContext)
+            GeckoThread.onResume()
+        } catch (_: Exception) {}
+
+        val session = activeMediaGeckoSession ?: activeTabId?.let { sessions[it]?.session }
+        session?.let { s ->
+            try {
+                s.sessionPictureInPicture.setKeepActive(true)
+                s.setActive(true)
+                s.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+            } catch (_: Exception) {}
+        }
+
+        if (!userPausedInPip) {
+            requestMediaAudioFocus()
+            if (isInPipMode && !isMediaPlaying) {
+                activeMediaSession?.play()
+                postYoutubeCmd("ensurePlay")
+            }
+        }
     }
 
     fun shouldAutoEnterPip(): Boolean {
@@ -172,6 +294,7 @@ class GeckoEngineController(
                 s.setActive(true)
             } catch (_: Exception) {}
         }
+        requestMediaAudioFocus()
     }
 
     private fun postYoutubeCmd(cmd: String, value: Any? = null, seconds: Int? = null) {
@@ -200,23 +323,13 @@ class GeckoEngineController(
         if (isInPip) {
             userPausedInPip = false
             val shouldResume = wasPlayingBeforePip || isMediaPlaying
-            session?.let { s ->
-                try {
-                    s.sessionPictureInPicture.setKeepActive(true)
-                    s.setActive(true)
-                    s.setPriorityHint(GeckoSession.PRIORITY_HIGH)
-                } catch (_: Exception) {}
-            }
+            keepGeckoAliveForPip()
             if (shouldResume) {
-                for (delayMs in longArrayOf(120L, 420L, 900L)) {
+                // Covers both immediate PiP entry AND AndroidX ProcessLifecycleOwner's 700ms pause timer!
+                for (delayMs in longArrayOf(120L, 420L, 820L, 1250L)) {
                     mainHandler.postDelayed({
                         if (isInPipMode && !userPausedInPip) {
-                            session?.let { s ->
-                                try {
-                                    s.sessionPictureInPicture.setKeepActive(true)
-                                    s.setActive(true)
-                                } catch (_: Exception) {}
-                            }
+                            keepGeckoAliveForPip()
                             if (!isMediaPlaying) {
                                 activeMediaSession?.play()
                                 postYoutubeCmd("ensurePlay")
@@ -256,12 +369,14 @@ class GeckoEngineController(
                     if (isYouTube) postYoutubeCmd("pause")
                 } else {
                     userPausedInPip = false
+                    requestMediaAudioFocus()
                     ms?.play()
                     if (isYouTube) postYoutubeCmd("play")
                 }
             }
             "play" -> {
                 userPausedInPip = false
+                requestMediaAudioFocus()
                 ms?.play()
                 if (isYouTube) postYoutubeCmd("play")
             }
@@ -269,6 +384,21 @@ class GeckoEngineController(
                 userPausedInPip = true
                 ms?.pause()
                 if (isYouTube) postYoutubeCmd("pause")
+            }
+            "toggleMute" -> {
+                val nextMuted = !isMediaMuted
+                isMediaMuted = nextMuted
+                ms?.muteAudio(nextMuted)
+                emitEvent(
+                    mapOf(
+                        "type" to "mediaState",
+                        "playing" to isMediaPlaying,
+                        "muted" to isMediaMuted,
+                        "title" to mediaTitle,
+                        "artist" to mediaArtist,
+                        "tabId" to (activeMediaTabId ?: "")
+                    )
+                )
             }
             "seekBack" -> {
                 if (isYouTube && coreExtensionPort != null) {
@@ -290,8 +420,11 @@ class GeckoEngineController(
                 if (isYouTube) postYoutubeCmd("pause")
                 activeMediaGeckoSession?.sessionPictureInPicture?.setKeepActive(false)
                 isMediaPlaying = false
+                isMediaMuted = false
+                abandonMediaAudioFocus()
                 MediaPlaybackService.stopService(appContext)
                 pipHost?.updateAutoPip(false, videoAspectWidth, videoAspectHeight)
+                emitEvent(mapOf("type" to "mediaState", "playing" to false, "muted" to false, "title" to ""))
             }
         }
     }
@@ -859,6 +992,134 @@ class GeckoEngineController(
                 } else {
                     result.success(null)
                 }
+            }
+
+            "setDohConfig" -> {
+                val mode = call.argument<String>("mode") ?: "cloudflare"
+                val (trrMode, uri) = when (mode) {
+                    "off" -> GeckoRuntimeSettings.TRR_MODE_OFF to ""
+                    "quad9" -> GeckoRuntimeSettings.TRR_MODE_FIRST to "https://dns.quad9.net/dns-query"
+                    "adguard" -> GeckoRuntimeSettings.TRR_MODE_FIRST to "https://dns.adguard-dns.com/dns-query"
+                    else -> GeckoRuntimeSettings.TRR_MODE_FIRST to "https://mozilla.cloudflare-dns.com/dns-query"
+                }
+                try {
+                    runtime.settings.setTrustedRecursiveResolverMode(trrMode)
+                    if (uri.isNotEmpty()) {
+                        runtime.settings.setTrustedRecursiveResolverUri(uri)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "setDohConfig failed: ${e.message}")
+                }
+                result.success(null)
+            }
+
+            "savePageAsPdf" -> {
+                val tabId = call.argument<String>("tabId") ?: activeTabId
+                val rawTitle = call.argument<String>("title") ?: "Aether_Page"
+                val session = tabId?.let { sessions[it]?.session }
+                if (session == null) {
+                    result.success(mapOf("ok" to false, "error" to "No active page"))
+                    return
+                }
+                val safeName = rawTitle.replace(Regex("[^a-zA-Z0-9._\\- ]"), "_")
+                    .trim()
+                    .take(64)
+                    .ifBlank { "Aether_Page" } + ".pdf"
+                session.saveAsPdf().accept(
+                    { inputStream ->
+                        if (inputStream == null) {
+                            result.success(mapOf("ok" to false, "error" to "Empty PDF stream"))
+                            return@accept
+                        }
+                        ioExecutor.execute {
+                            try {
+                                val savedUri: String
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                    val values = ContentValues().apply {
+                                        put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                                        put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
+                                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                                    }
+                                    val resolver = appContext.contentResolver
+                                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                                        ?: throw IllegalStateException("Could not create Download entry")
+                                    resolver.openOutputStream(uri)?.use { out ->
+                                        inputStream.use { inp -> inp.copyTo(out) }
+                                    }
+                                    savedUri = uri.toString()
+                                } else {
+                                    val dir = Environment.getExternalStoragePublicDirectory(
+                                        Environment.DIRECTORY_DOWNLOADS
+                                    )
+                                    if (!dir.exists()) dir.mkdirs()
+                                    val file = File(dir, safeName)
+                                    FileOutputStream(file).use { out ->
+                                        inputStream.use { inp -> inp.copyTo(out) }
+                                    }
+                                    savedUri = Uri.fromFile(file).toString()
+                                }
+                                mainHandler.post {
+                                    result.success(
+                                        mapOf(
+                                            "ok" to true,
+                                            "filename" to safeName,
+                                            "uri" to savedUri
+                                        )
+                                    )
+                                }
+                            } catch (e: Exception) {
+                                Log.w(TAG, "savePageAsPdf write error: ${e.message}")
+                                mainHandler.post {
+                                    result.success(mapOf("ok" to false, "error" to (e.message ?: "Write error")))
+                                }
+                            }
+                        }
+                    },
+                    { err ->
+                        result.success(mapOf("ok" to false, "error" to (err?.message ?: "PDF failed")))
+                    }
+                )
+            }
+
+            "printPage" -> {
+                val tabId = call.argument<String>("tabId") ?: activeTabId
+                val session = tabId?.let { sessions[it]?.session }
+                try {
+                    session?.printPageContent()
+                    result.success(session != null)
+                } catch (e: Exception) {
+                    Log.w(TAG, "printPage failed: ${e.message}")
+                    result.success(false)
+                }
+            }
+
+            "shareText" -> {
+                val title = call.argument<String>("title") ?: ""
+                val text = call.argument<String>("text") ?: ""
+                if (text.isNotBlank()) {
+                    try {
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            if (title.isNotBlank()) putExtra(Intent.EXTRA_SUBJECT, title)
+                            putExtra(Intent.EXTRA_TEXT, text)
+                        }
+                        val chooser = Intent.createChooser(sendIntent, "Share via").apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        appContext.startActivity(chooser)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "shareText failed: ${e.message}")
+                    }
+                }
+                result.success(null)
+            }
+
+            "mediaControl" -> {
+                val cmd = call.argument<String>("cmd") ?: ""
+                if (cmd.isNotEmpty()) {
+                    handleMediaControl(cmd)
+                }
+                result.success(null)
             }
 
             "syncCoreExtensionConfig" -> {
@@ -1447,8 +1708,10 @@ class GeckoEngineController(
                     mapOf(
                         "type" to "mediaState",
                         "playing" to isMediaPlaying,
+                        "muted" to isMediaMuted,
                         "title" to mediaTitle,
-                        "artist" to mediaArtist
+                        "artist" to mediaArtist,
+                        "tabId" to tabId
                     )
                 )
             }
@@ -1458,6 +1721,7 @@ class GeckoEngineController(
                 activeMediaGeckoSession = session
                 activeMediaTabId = tabId
                 isMediaPlaying = true
+                requestMediaAudioFocus()
                 if (backgroundPlayEnabled) {
                     pipHost?.ensureNotificationPermission()
                     session.sessionPictureInPicture.setKeepActive(true)
@@ -1469,7 +1733,16 @@ class GeckoEngineController(
                     )
                 }
                 pipHost?.updateAutoPip(shouldAutoEnterPip(), videoAspectWidth, videoAspectHeight)
-                emitEvent(mapOf("type" to "mediaState", "playing" to true, "title" to mediaTitle))
+                emitEvent(
+                    mapOf(
+                        "type" to "mediaState",
+                        "playing" to true,
+                        "muted" to isMediaMuted,
+                        "title" to mediaTitle,
+                        "artist" to mediaArtist,
+                        "tabId" to tabId
+                    )
+                )
             }
 
             override fun onPause(session: GeckoSession, mediaSession: MediaSession) {
@@ -1491,7 +1764,16 @@ class GeckoEngineController(
                         videoAspectWidth,
                         videoAspectHeight
                     )
-                    emitEvent(mapOf("type" to "mediaState", "playing" to false, "title" to mediaTitle))
+                    emitEvent(
+                        mapOf(
+                            "type" to "mediaState",
+                            "playing" to false,
+                            "muted" to isMediaMuted,
+                            "title" to mediaTitle,
+                            "artist" to mediaArtist,
+                            "tabId" to tabId
+                        )
+                    )
                 }
             }
 
@@ -1499,9 +1781,19 @@ class GeckoEngineController(
                 session.sessionPictureInPicture.setKeepActive(false)
                 if (activeMediaSession === mediaSession) {
                     isMediaPlaying = false
+                    isMediaMuted = false
+                    abandonMediaAudioFocus()
                     MediaPlaybackService.stopService(appContext)
                     pipHost?.updateAutoPip(false, videoAspectWidth, videoAspectHeight)
-                    emitEvent(mapOf("type" to "mediaState", "playing" to false, "title" to ""))
+                    emitEvent(
+                        mapOf(
+                            "type" to "mediaState",
+                            "playing" to false,
+                            "muted" to false,
+                            "title" to "",
+                            "tabId" to ""
+                        )
+                    )
                 }
             }
 

@@ -29,6 +29,17 @@ void main() {
       const MethodChannel('com.aether.browser/engine'),
       (call) async {
         recordedEngineCalls.add(call);
+        if (call.method == 'savePageAsPdf') {
+          return {
+            'ok': true,
+            'filename': 'aether_export.pdf',
+            'filePath': '/storage/emulated/0/Download/aether_export.pdf',
+            'bytes': 4096,
+          };
+        }
+        if (call.method == 'printPage') {
+          return true;
+        }
         return null;
       },
     );
@@ -574,6 +585,142 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.text('Library'), findsOneWidget);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        ctrl.dispose();
+      },
+    );
+
+    test('v1.3.0 Features & Perf Isolation: DoH, PDF, Print, Clean Share, Zoom, Media Mute, /glance & Zero-Rebuild Banner',
+        () async {
+      final ctrl = BrowserController();
+      await ctrl.init();
+
+      // 1. Encrypted DNS-over-HTTPS (DoH) synced on init and settings update
+      expect(ctrl.settings.dohProvider, 'cloudflare');
+      expect(
+        recordedEngineCalls.any((c) =>
+            c.method == 'setDohConfig' &&
+            (c.arguments as Map)['mode'] == 'cloudflare'),
+        isTrue,
+      );
+      recordedEngineCalls.clear();
+      await ctrl.updateSettings(ctrl.settings.copyWith(dohProvider: 'adguard'));
+      expect(
+        recordedEngineCalls.any((c) =>
+            c.method == 'setDohConfig' &&
+            (c.arguments as Map)['mode'] == 'adguard'),
+        isTrue,
+      );
+
+      // 2. Perf isolation: showBanner updates bannerNotifier WITHOUT firing root listeners
+      var rootNotifications = 0;
+      ctrl.addListener(() => rootNotifications++);
+      ctrl.showBanner('Fast isolated toast');
+      expect(ctrl.bannerNotifier.value, 'Fast isolated toast');
+      expect(rootNotifications, 0);
+
+      // 3. Navigate to a URL with tracking params and test PDF, Print, Clean Share, Per-Site Zoom
+      await ctrl.navigateCurrentTab(
+        'https://docs.flutter.dev/perf?utm_source=x&fbclid=abc&tab=1',
+      );
+
+      recordedEngineCalls.clear();
+      final pdfOk = await ctrl.saveCurrentPageAsPdf();
+      expect(pdfOk, isTrue);
+      expect(ctrl.downloads.first.filename, 'aether_export.pdf');
+      expect(ctrl.downloads.first.mimeType, 'application/pdf');
+
+      final printOk = await ctrl.printCurrentPage();
+      expect(printOk, isTrue);
+      expect(recordedEngineCalls.any((c) => c.method == 'printPage'), isTrue);
+
+      recordedEngineCalls.clear();
+      await ctrl.shareCurrentPage();
+      expect(
+        recordedEngineCalls.any((c) =>
+            c.method == 'shareText' &&
+            (c.arguments as Map)['text'] ==
+                'https://docs.flutter.dev/perf?tab=1'),
+        isTrue,
+      );
+
+      // 4. Per-Site Instant Zoom
+      expect(ctrl.currentSiteZoom, 100);
+      await ctrl.adjustCurrentSiteZoom(20);
+      expect(ctrl.currentSiteZoom, 120);
+      await ctrl.resetCurrentSiteZoom();
+      expect(ctrl.currentSiteZoom, 100);
+
+      // 5. Native Media Control (Mute toggle)
+      recordedEngineCalls.clear();
+      await ctrl.mediaControl('toggleMute');
+      expect(ctrl.isMediaMuted, isTrue);
+      expect(
+        recordedEngineCalls.any((c) =>
+            c.method == 'mediaControl' &&
+            (c.arguments as Map)['cmd'] == 'toggleMute'),
+        isTrue,
+      );
+
+      // 6. Direct `/glance <query>` slash command
+      final glanceSuggs = ctrl.getSuggestions('/glance rust async');
+      expect(glanceSuggs.length, 1);
+      expect(glanceSuggs.first.commandId, 'glance');
+      expect(glanceSuggs.first.url, contains('rust'));
+
+      ctrl.dispose();
+    });
+
+    testWidgets(
+      'v1.3.0 360x780 Smoke Test: Actions Menu (Zoom / PDF / Print / Share / Glance) & Settings DoH',
+      (WidgetTester tester) async {
+        configurePhoneViewport(tester);
+
+        final ctrl = BrowserController();
+        await tester.runAsync(() => ctrl.init());
+        await tester.runAsync(
+          () => ctrl.navigateCurrentTab('https://docs.flutter.dev/perf'),
+        );
+
+        await tester.pumpWidget(AetherBrowserApp(controller: ctrl));
+        await tester.pumpAndSettle();
+
+        // Open Actions Menu sheet
+        await tester.tap(find.byIcon(Icons.more_horiz_rounded));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Page Zoom'), findsOneWidget);
+        expect(find.text('100%'), findsOneWidget);
+        expect(find.text('Share Clean'), findsOneWidget);
+        expect(find.text('Save PDF'), findsOneWidget);
+        expect(find.text('Print'), findsOneWidget);
+        expect(find.text('Quick Glance'), findsOneWidget);
+
+        // Tap Zoom In inside menu -> updates live to 110%
+        await tester.tap(find.byTooltip('Zoom In'));
+        await tester.pumpAndSettle();
+        expect(find.text('110%'), findsOneWidget);
+
+        // Close menu and verify Settings Encrypted DNS (DoH) renders cleanly
+        Navigator.of(tester.element(find.text('Page Zoom'))).pop();
+        await tester.pumpAndSettle();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AetherTheme.buildTheme(
+              brightness: Brightness.dark,
+              accent: const Color(0xFF8C9EFF),
+            ),
+            home: SettingsScreen(controller: ctrl),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.scrollUntilVisible(
+          find.text('Encrypted DNS (DoH)'),
+          200,
+        );
+        expect(find.text('Encrypted DNS (DoH)'), findsOneWidget);
 
         await tester.pumpWidget(const SizedBox.shrink());
         ctrl.dispose();

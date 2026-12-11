@@ -1171,6 +1171,31 @@ class _ZenSidebarDrawerState extends State<ZenSidebarDrawer> {
                               ),
                             ),
                           ),
+                          if (tab.id == ctrl.mediaTabId && ctrl.isMediaPlaying)
+                            Tooltip(
+                              message: ctrl.isMediaMuted
+                                  ? 'Unmute Tab'
+                                  : 'Mute Tab',
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(8),
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  ctrl.mediaControl('toggleMute');
+                                },
+                                child: Padding(
+                                  padding: const EdgeInsets.all(4),
+                                  child: Icon(
+                                    ctrl.isMediaMuted
+                                        ? Icons.volume_off_rounded
+                                        : Icons.volume_up_rounded,
+                                    size: 15.5,
+                                    color: ctrl.isMediaMuted
+                                        ? Colors.amberAccent
+                                        : const Color(0xFF10B981),
+                                  ),
+                                ),
+                              ),
+                            ),
                           if (isSplit)
                             Padding(
                               padding: const EdgeInsets.only(right: 2),

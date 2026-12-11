@@ -337,4 +337,33 @@ class GeckoBridge {
   Future<String?> getInitialIntentUrl() async {
     return await _invoke<String>('getInitialIntentUrl');
   }
+
+  Future<void> setDohConfig(String mode) async {
+    await _invoke('setDohConfig', {'mode': mode});
+  }
+
+  Future<Map<String, dynamic>> savePageAsPdf({
+    required String tabId,
+    required String title,
+  }) async {
+    final res = await _invoke<Map<dynamic, dynamic>>('savePageAsPdf', {
+      'tabId': tabId,
+      'title': title,
+    });
+    if (res == null) return {'ok': false, 'error': 'Engine unavailable'};
+    return Map<String, dynamic>.from(res);
+  }
+
+  Future<bool> printPage(String tabId) async {
+    final res = await _invoke<bool>('printPage', {'tabId': tabId});
+    return res ?? false;
+  }
+
+  Future<void> shareText({required String title, required String text}) async {
+    await _invoke('shareText', {'title': title, 'text': text});
+  }
+
+  Future<void> mediaControl(String cmd) async {
+    await _invoke('mediaControl', {'cmd': cmd});
+  }
 }

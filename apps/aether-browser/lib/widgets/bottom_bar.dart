@@ -341,17 +341,23 @@ class _AetherBottomBarState extends State<AetherBottomBar> {
                           ? const Color(0xFF10B981)
                           : scheme.onSurfaceVariant,
                     ),
-                    if (tab.trackersBlocked > 0) ...[
-                      const SizedBox(width: 3),
-                      Text(
-                        '${tab.trackersBlocked}',
-                        style: const TextStyle(
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w800,
-                          color: Color(0xFF10B981),
-                        ),
-                      ),
-                    ],
+                    ValueListenableBuilder<int>(
+                      valueListenable: ctrl.blockedCountNotifier,
+                      builder: (_, count, _) {
+                        if (count <= 0) return const SizedBox.shrink();
+                        return Padding(
+                          padding: const EdgeInsets.only(left: 3),
+                          child: Text(
+                            '$count',
+                            style: const TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w800,
+                              color: Color(0xFF10B981),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
                   ],
                 ),
               ),

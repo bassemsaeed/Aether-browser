@@ -150,6 +150,21 @@ class _BrowserShellState extends State<BrowserShell> {
   void _handleSlashCommand(String commandId) {
     final ctrl = widget.controller;
     switch (commandId) {
+      case 'glance':
+        ctrl.openGlance(
+          ctrl.settings.activeSearchEngine.homeUrl,
+          title: 'Quick Lookup',
+        );
+        break;
+      case 'pdf':
+        ctrl.saveCurrentPageAsPdf();
+        break;
+      case 'print':
+        ctrl.printCurrentPage();
+        break;
+      case 'share':
+        ctrl.shareCurrentPage();
+        break;
       case 'compact':
         ctrl.toggleCompactMode();
         break;
@@ -437,6 +452,20 @@ class _BrowserShellState extends State<BrowserShell> {
                             ),
                           ),
 
+                        // Global Background Media Mini-Player (appears when another tab plays audio/video)
+                        if (!isPip &&
+                            !hideBar &&
+                            !_omniboxOpen &&
+                            !ctrl.isGlanceOpen &&
+                            ctrl.isMediaPlayingInBackground)
+                          Positioned(
+                            left: 14,
+                            right: 14,
+                            bottom:
+                                MediaQuery.of(context).padding.bottom + 76,
+                            child: _buildBackgroundMediaPill(context, ctrl),
+                          ),
+
                         // Zen Glance Floating Preview Modal
                         if (!isPip && ctrl.isGlanceOpen)
                           _buildZenGlanceModal(context, ctrl, bg),
@@ -449,32 +478,40 @@ class _BrowserShellState extends State<BrowserShell> {
                             onCommand: _handleSlashCommand,
                           ),
 
-                        // Transient Status Pill
-                        if (!isPip && ctrl.statusBanner != null)
+                        // Isolated Transient Status Pill (zero root BrowserShell rebuilds)
+                        if (!isPip)
                           Positioned(
                             top: topInset + 10,
                             left: 20,
                             right: 20,
                             child: IgnorePointer(
-                              child: Center(
-                                child: GlassSurface(
-                                  borderRadius: BorderRadius.circular(24),
-                                  tintColor: const Color(0xF5151924),
-                                  borderColor:
-                                      Colors.white.withValues(alpha: 0.20),
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 16,
-                                    vertical: 9,
-                                  ),
-                                  child: Text(
-                                    ctrl.statusBanner!,
-                                    style: const TextStyle(
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w600,
-                                      color: Colors.white,
+                              child: ValueListenableBuilder<String?>(
+                                valueListenable: ctrl.bannerNotifier,
+                                builder: (_, banner, _) {
+                                  if (banner == null) {
+                                    return const SizedBox.shrink();
+                                  }
+                                  return Center(
+                                    child: GlassSurface(
+                                      borderRadius: BorderRadius.circular(24),
+                                      tintColor: const Color(0xF5151924),
+                                      borderColor: Colors.white
+                                          .withValues(alpha: 0.20),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 16,
+                                        vertical: 9,
+                                      ),
+                                      child: Text(
+                                        banner,
+                                        style: const TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: Colors.white,
+                                        ),
+                                      ),
                                     ),
-                                  ),
-                                ),
+                                  );
+                                },
                               ),
                             ),
                           ),
@@ -487,6 +524,107 @@ class _BrowserShellState extends State<BrowserShell> {
           ),
         );
       },
+    );
+  }
+
+  Widget _buildBackgroundMediaPill(
+    BuildContext context,
+    BrowserController ctrl,
+  ) {
+    final spaceColor = Color(ctrl.activeSpace.colorValue);
+    final label =
+        ctrl.mediaTitle.isNotEmpty ? ctrl.mediaTitle : 'Playing in background';
+    return GlassSurface(
+      height: 44,
+      borderRadius: BorderRadius.circular(22),
+      tintColor: const Color(0xF2151924),
+      borderColor: spaceColor.withValues(alpha: 0.45),
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      child: Row(
+        children: [
+          Container(
+            width: 26,
+            height: 26,
+            decoration: BoxDecoration(
+              color: const Color(0xFF10B981).withValues(alpha: 0.2),
+              shape: BoxShape.circle,
+            ),
+            child: const Icon(
+              Icons.graphic_eq_rounded,
+              size: 15,
+              color: Color(0xFF10B981),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                HapticFeedback.selectionClick();
+                if (ctrl.mediaTabId.isNotEmpty) {
+                  ctrl.activateTab(ctrl.mediaTabId);
+                }
+              },
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: Colors.white,
+                ),
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: ctrl.isMediaMuted ? 'Unmute' : 'Mute',
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+            icon: Icon(
+              ctrl.isMediaMuted
+                  ? Icons.volume_off_rounded
+                  : Icons.volume_up_rounded,
+              size: 18,
+              color: ctrl.isMediaMuted ? Colors.amberAccent : Colors.white70,
+            ),
+            onPressed: () {
+              HapticFeedback.selectionClick();
+              ctrl.mediaControl('toggleMute');
+            },
+          ),
+          IconButton(
+            tooltip: ctrl.isMediaPlaying ? 'Pause' : 'Play',
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+            icon: Icon(
+              ctrl.isMediaPlaying
+                  ? Icons.pause_rounded
+                  : Icons.play_arrow_rounded,
+              size: 20,
+              color: Colors.white,
+            ),
+            onPressed: () {
+              HapticFeedback.selectionClick();
+              ctrl.mediaControl('togglePlayPause');
+            },
+          ),
+          IconButton(
+            tooltip: 'Stop Media',
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 30, height: 34),
+            icon: const Icon(
+              Icons.close_rounded,
+              size: 17,
+              color: Colors.white60,
+            ),
+            onPressed: () {
+              HapticFeedback.selectionClick();
+              ctrl.mediaControl('stop');
+            },
+          ),
+        ],
+      ),
     );
   }
 
@@ -912,70 +1050,185 @@ class _BrowserShellState extends State<BrowserShell> {
       context: context,
       isScrollControlled: true,
       builder: (ctx) => SafeArea(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(14, 10, 14, 18),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               Row(
-                mainAxisAlignment: MainAxisAlignment.spaceAround,
                 children: [
-                  _QuickActionTile(
-                    icon: Icons.arrow_back_rounded,
-                    label: 'Back',
-                    enabled: tab.canGoBack,
-                    onTap: () {
-                      Navigator.pop(ctx);
-                      ctrl.goBack();
-                    },
+                  Expanded(
+                    child: _QuickActionTile(
+                      icon: Icons.arrow_back_rounded,
+                      label: 'Back',
+                      enabled: tab.canGoBack,
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        ctrl.goBack();
+                      },
+                    ),
                   ),
-                  _QuickActionTile(
-                    icon: Icons.arrow_forward_rounded,
-                    label: 'Forward',
-                    enabled: tab.canGoForward,
-                    onTap: () {
-                      Navigator.pop(ctx);
-                      ctrl.goForward();
-                    },
+                  Expanded(
+                    child: _QuickActionTile(
+                      icon: Icons.arrow_forward_rounded,
+                      label: 'Forward',
+                      enabled: tab.canGoForward,
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        ctrl.goForward();
+                      },
+                    ),
                   ),
-                  _QuickActionTile(
-                    icon: tab.isLoading
-                        ? Icons.close_rounded
-                        : Icons.refresh_rounded,
-                    label: tab.isLoading ? 'Stop' : 'Reload',
-                    enabled: !tab.isHomePage,
-                    onTap: () {
-                      Navigator.pop(ctx);
-                      ctrl.reloadOrStop();
-                    },
+                  Expanded(
+                    child: _QuickActionTile(
+                      icon: tab.isLoading
+                          ? Icons.close_rounded
+                          : Icons.refresh_rounded,
+                      label: tab.isLoading ? 'Stop' : 'Reload',
+                      enabled: !tab.isHomePage,
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        ctrl.reloadOrStop();
+                      },
+                    ),
                   ),
-                  _QuickActionTile(
-                    icon: bookmarked
-                        ? Icons.star_rounded
-                        : Icons.star_outline_rounded,
-                    label: bookmarked ? 'Saved' : 'Bookmark',
-                    enabled: !tab.isHomePage,
-                    onTap: () {
-                      Navigator.pop(ctx);
-                      ctrl.toggleBookmarkForActiveTab();
-                    },
+                  Expanded(
+                    child: _QuickActionTile(
+                      icon: bookmarked
+                          ? Icons.star_rounded
+                          : Icons.star_outline_rounded,
+                      label: bookmarked ? 'Saved' : 'Bookmark',
+                      enabled: !tab.isHomePage,
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        ctrl.toggleBookmarkForActiveTab();
+                      },
+                    ),
                   ),
-                  _QuickActionTile(
-                    icon: Icons.home_outlined,
-                    label: 'Start',
-                    onTap: () {
-                      Navigator.pop(ctx);
-                      ctrl.navigateCurrentTab('aether://home');
-                    },
+                  Expanded(
+                    child: _QuickActionTile(
+                      icon: Icons.home_outlined,
+                      label: 'Start',
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        ctrl.navigateCurrentTab('aether://home');
+                      },
+                    ),
                   ),
                 ],
               ),
+              if (!tab.isHomePage) ...[
+                const SizedBox(height: 12),
+                ListenableBuilder(
+                  listenable: ctrl,
+                  builder: (context, _) {
+                    final zoom = ctrl.currentSiteZoom;
+                    final scheme = Theme.of(context).colorScheme;
+                    return Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: scheme.surfaceContainerHighest
+                            .withValues(alpha: 0.55),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.text_fields_rounded,
+                            size: 16,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Page Zoom',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: scheme.onSurface,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Zoom Out',
+                            visualDensity: VisualDensity.compact,
+                            constraints: const BoxConstraints.tightFor(
+                                width: 34, height: 32),
+                            icon: const Icon(Icons.remove_rounded, size: 17),
+                            onPressed: zoom > 70
+                                ? () => ctrl.adjustCurrentSiteZoom(-10)
+                                : null,
+                          ),
+                          GestureDetector(
+                            onTap: zoom != 100
+                                ? ctrl.resetCurrentSiteZoom
+                                : null,
+                            child: Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 6),
+                              child: Text(
+                                '$zoom%',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: zoom == 100
+                                      ? scheme.onSurface
+                                      : scheme.primary,
+                                ),
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Zoom In',
+                            visualDensity: VisualDensity.compact,
+                            constraints: const BoxConstraints.tightFor(
+                                width: 34, height: 32),
+                            icon: const Icon(Icons.add_rounded, size: 17),
+                            onPressed: zoom < 170
+                                ? () => ctrl.adjustCurrentSiteZoom(10)
+                                : null,
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ],
               const Divider(height: 20),
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
                 children: [
                   if (!tab.isHomePage) ...[
+                    _MenuChip(
+                      icon: Icons.share_rounded,
+                      label: 'Share Clean',
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        ctrl.shareCurrentPage();
+                      },
+                    ),
+                    _MenuChip(
+                      icon: Icons.picture_as_pdf_outlined,
+                      label: 'Save PDF',
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        ctrl.saveCurrentPageAsPdf();
+                      },
+                    ),
+                    _MenuChip(
+                      icon: Icons.print_outlined,
+                      label: 'Print',
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        ctrl.printCurrentPage();
+                      },
+                    ),
                     _MenuChip(
                       icon: Icons.sync_rounded,
                       label: 'Hard Reload',
@@ -995,6 +1248,17 @@ class _BrowserShellState extends State<BrowserShell> {
                       },
                     ),
                   ],
+                  _MenuChip(
+                    icon: Icons.visibility_outlined,
+                    label: 'Quick Glance',
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      ctrl.openGlance(
+                        ctrl.settings.activeSearchEngine.homeUrl,
+                        title: 'Quick Lookup',
+                      );
+                    },
+                  ),
                   _MenuChip(
                     icon: Icons.cleaning_services_rounded,
                     label: 'Empty Cache',
@@ -1435,6 +1699,8 @@ class _QuickActionTile extends StatelessWidget {
             const SizedBox(height: 4),
             Text(
               label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 11,
                 color: enabled

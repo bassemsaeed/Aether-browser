@@ -845,6 +845,7 @@ class BrowserSettings {
     this.customSearchTemplate = '',
     this.etpLevel = 'strict',
     this.httpsOnly = true,
+    this.dohProvider = 'cloudflare',
     this.adBlockEnabled = true,
     this.cosmeticAdBlock = true,
     this.stripTrackingParams = true,
@@ -869,6 +870,7 @@ class BrowserSettings {
   final String customSearchTemplate;
   final String etpLevel;
   final bool httpsOnly;
+  final String dohProvider;
   final bool adBlockEnabled;
   final bool cosmeticAdBlock;
   final bool stripTrackingParams;
@@ -910,6 +912,7 @@ class BrowserSettings {
     String? customSearchTemplate,
     String? etpLevel,
     bool? httpsOnly,
+    String? dohProvider,
     bool? adBlockEnabled,
     bool? cosmeticAdBlock,
     bool? stripTrackingParams,
@@ -934,6 +937,7 @@ class BrowserSettings {
         customSearchTemplate: customSearchTemplate ?? this.customSearchTemplate,
         etpLevel: etpLevel ?? this.etpLevel,
         httpsOnly: httpsOnly ?? this.httpsOnly,
+        dohProvider: dohProvider ?? this.dohProvider,
         adBlockEnabled: adBlockEnabled ?? this.adBlockEnabled,
         cosmeticAdBlock: cosmeticAdBlock ?? this.cosmeticAdBlock,
         stripTrackingParams: stripTrackingParams ?? this.stripTrackingParams,
@@ -960,6 +964,7 @@ class BrowserSettings {
         'customSearchTemplate': customSearchTemplate,
         'etpLevel': etpLevel,
         'httpsOnly': httpsOnly,
+        'dohProvider': dohProvider,
         'adBlockEnabled': adBlockEnabled,
         'cosmeticAdBlock': cosmeticAdBlock,
         'stripTrackingParams': stripTrackingParams,
@@ -986,6 +991,7 @@ class BrowserSettings {
         customSearchTemplate: (json['customSearchTemplate'] as String?) ?? '',
         etpLevel: (json['etpLevel'] as String?) ?? 'strict',
         httpsOnly: (json['httpsOnly'] as bool?) ?? true,
+        dohProvider: (json['dohProvider'] as String?) ?? 'cloudflare',
         adBlockEnabled: (json['adBlockEnabled'] as bool?) ?? true,
         cosmeticAdBlock: (json['cosmeticAdBlock'] as bool?) ?? true,
         stripTrackingParams: (json['stripTrackingParams'] as bool?) ?? true,

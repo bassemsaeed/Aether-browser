@@ -56,13 +56,31 @@ class _OmniboxOverlayState extends State<OmniboxOverlay> {
     if (trimmed.startsWith('/')) {
       final matches = widget.controller.getSuggestions(trimmed);
       if (matches.isNotEmpty && matches.first.commandId != null) {
+        final match = matches.first;
         widget.onClose();
-        widget.onCommand(matches.first.commandId!);
+        if (match.commandId == 'glance' && match.url.isNotEmpty) {
+          widget.controller.openGlance(match.url);
+        } else {
+          widget.onCommand(match.commandId!);
+        }
         return;
       }
     }
     widget.onClose();
     widget.controller.navigateCurrentTab(trimmed);
+  }
+
+  void _openInGlance(String input) {
+    final trimmed = input.trim();
+    widget.onClose();
+    if (trimmed.isEmpty) {
+      widget.controller.openGlance(
+        widget.controller.settings.activeSearchEngine.homeUrl,
+        title: 'Quick Lookup',
+      );
+    } else {
+      widget.controller.openGlance(trimmed);
+    }
   }
 
   void _insertToken(String token) {
@@ -149,6 +167,19 @@ class _OmniboxOverlayState extends State<OmniboxOverlay> {
                                       setState(() {});
                                     },
                                   ),
+                                if (_textCtrl.text.trim().isNotEmpty &&
+                                    !_textCtrl.text.trim().startsWith('/'))
+                                  IconButton(
+                                    tooltip: 'Quick Lookup in Glance',
+                                    visualDensity: VisualDensity.compact,
+                                    icon: Icon(
+                                      Icons.visibility_outlined,
+                                      size: 19,
+                                      color: accentText,
+                                    ),
+                                    onPressed: () =>
+                                        _openInGlance(_textCtrl.text),
+                                  ),
                                 IconButton(
                                   visualDensity: VisualDensity.compact,
                                   icon: Icon(Icons.arrow_forward_rounded,
@@ -229,6 +260,10 @@ class _OmniboxOverlayState extends State<OmniboxOverlay> {
                                   );
                                 }),
                                 _HelperPill(
+                                  label: 'Glance',
+                                  onTap: () => _openInGlance(_textCtrl.text),
+                                ),
+                                _HelperPill(
                                   label: '/cmd',
                                   onTap: () {
                                     _textCtrl.text = '/';
@@ -297,7 +332,12 @@ class _OmniboxOverlayState extends State<OmniboxOverlay> {
                                     onTap: () {
                                       widget.onClose();
                                       if (s.commandId != null) {
-                                        widget.onCommand(s.commandId!);
+                                        if (s.commandId == 'glance' &&
+                                            s.url.isNotEmpty) {
+                                          widget.controller.openGlance(s.url);
+                                        } else {
+                                          widget.onCommand(s.commandId!);
+                                        }
                                       } else if (s.tabId != null) {
                                         widget.controller.activateTab(s.tabId!);
                                       } else {

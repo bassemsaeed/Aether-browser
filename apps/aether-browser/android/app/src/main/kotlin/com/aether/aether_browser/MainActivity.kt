@@ -126,6 +126,13 @@ class MainActivity : FlutterActivity() {
         super.onDestroy()
     }
 
+    override fun onPause() {
+        super.onPause()
+        if (isInPictureInPictureMode) {
+            engineController?.keepGeckoAliveForPip()
+        }
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         val ctrl = engineController ?: return

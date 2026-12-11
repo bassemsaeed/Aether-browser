@@ -116,17 +116,20 @@ class BrowserController extends ChangeNotifier {
   bool _isFullScreen = false;
   int _overlayHideCount = 0;
   bool _zapperActive = false;
-  String? _statusBanner;
 
-  // Isolated ValueNotifiers prevent high-frequency progress/theme rebuilds across the whole widget tree
+  // Isolated ValueNotifiers prevent high-frequency progress/theme/ad-block/toast rebuilds across the whole widget tree
   final ValueNotifier<({String themeMode, int accent})> themeNotifier =
       ValueNotifier((themeMode: 'dark', accent: 0xFF8C9EFF));
   final ValueNotifier<int> progressNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> blockedCountNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<String?> bannerNotifier = ValueNotifier<String?>(null);
 
-  // PiP & YouTube Pro playback state
+  // PiP & YouTube Pro / Global Media playback state
   bool _isInPipMode = false;
   bool _isMediaPlaying = false;
+  bool _isMediaMuted = false;
   String _mediaTitle = '';
+  String _mediaTabId = '';
   double _youtubeSpeed = 1.0;
   bool _youtubeLoop = false;
 
@@ -157,7 +160,14 @@ class BrowserController extends ChangeNotifier {
   // --- Getters ---
   bool get isInPipMode => _isInPipMode;
   bool get isMediaPlaying => _isMediaPlaying;
+  bool get isMediaMuted => _isMediaMuted;
   String get mediaTitle => _mediaTitle;
+  String get mediaTabId => _mediaTabId;
+  bool get isMediaPlayingInBackground =>
+      _isMediaPlaying &&
+      _mediaTabId.isNotEmpty &&
+      _mediaTabId != _activeTabId &&
+      _findTab(_mediaTabId) != null;
   double get youtubeSpeed => _youtubeSpeed;
   bool get youtubeLoop => _youtubeLoop;
   List<BrowserSpace> get spaces => List.unmodifiable(_spaces);
@@ -186,7 +196,7 @@ class BrowserController extends ChangeNotifier {
   bool get isFullScreen => _isFullScreen;
   bool get engineOverlayHidden => _overlayHideCount > 0;
   bool get zapperActive => _zapperActive;
-  String? get statusBanner => _statusBanner;
+  String? get statusBanner => bannerNotifier.value;
 
   String? get splitTabId => _splitTabId;
   bool get isSplitViewActive => _splitTabId != null && _findTab(_splitTabId!) != null;
@@ -334,11 +344,13 @@ class BrowserController extends ChangeNotifier {
       themeMode: _settings.themeMode,
       accent: _settings.accentColorValue,
     );
+    blockedCountNotifier.value = activeTab.trackersBlocked;
 
     _initialized = true;
     notifyListeners();
 
     await _syncPrivacyToEngine();
+    await _bridge.setDohConfig(_settings.dohProvider);
     await _syncViewportBackgroundColor();
     await _syncCoreExtensionConfig();
     await _bridge.setMediaOptions(
@@ -659,8 +671,10 @@ class BrowserController extends ChangeNotifier {
       case 'locationChange':
         final url = event['url'] as String? ?? '';
         if (url.isEmpty || url == 'about:blank') return;
+        bool resetBlocked = false;
         _updateTab(tabId, (t) {
           final isNewOrigin = t.displayHost != hostOf(url);
+          if (isNewOrigin && tabId == _activeTabId) resetBlocked = true;
           return t.copyWith(
             url: url,
             isSleeping: false,
@@ -670,6 +684,7 @@ class BrowserController extends ChangeNotifier {
             lastActiveAt: DateTime.now().millisecondsSinceEpoch,
           );
         });
+        if (resetBlocked) blockedCountNotifier.value = 0;
         final tab = _findTab(tabId);
         if (tab != null && !tab.isPrivate) {
           _recordHistory(url, tab.title, incrementCount: true);
@@ -710,7 +725,17 @@ class BrowserController extends ChangeNotifier {
 
       case 'mediaState':
         _isMediaPlaying = event['playing'] as bool? ?? false;
-        _mediaTitle = event['title'] as String? ?? _mediaTitle;
+        final nextTitle = event['title'] as String? ?? '';
+        if (nextTitle.isNotEmpty) _mediaTitle = nextTitle;
+        if (event.containsKey('muted')) {
+          _isMediaMuted = event['muted'] as bool? ?? false;
+        }
+        final incomingTabId = event['tabId'] as String? ?? '';
+        if (incomingTabId.isNotEmpty) {
+          _mediaTabId = incomingTabId;
+        } else if (!_isMediaPlaying) {
+          _mediaTabId = '';
+        }
         notifyListeners();
         break;
 
@@ -736,16 +761,23 @@ class BrowserController extends ChangeNotifier {
         final host = Uri.tryParse(blockedUri)?.host ?? blockedUri;
         _totalTrackersBlocked += 1;
         final targetId = tabId.isNotEmpty ? tabId : _activeTabId;
-        _updateTab(targetId, (t) {
-          final domains = List<String>.from(t.blockedDomains);
+        final idx = _tabs.indexWhere((t) => t.id == targetId);
+        if (idx >= 0) {
+          final current = _tabs[idx];
+          final domains = List<String>.from(current.blockedDomains);
           if (host.isNotEmpty && !domains.contains(host) && domains.length < 50) {
             domains.add(host);
           }
-          return t.copyWith(
-            trackersBlocked: t.trackersBlocked + 1,
+          final nextCount = current.trackersBlocked + 1;
+          _tabs[idx] = current.copyWith(
+            trackersBlocked: nextCount,
             blockedDomains: domains,
           );
-        });
+          if (targetId == _activeTabId) {
+            blockedCountNotifier.value = nextCount;
+          }
+          _schedulePersist();
+        }
         break;
 
       case 'elementZapped':
@@ -936,13 +968,11 @@ class BrowserController extends ChangeNotifier {
 
   void showBanner(String message) {
     if (_disposed) return;
-    _statusBanner = message;
-    notifyListeners();
+    bannerNotifier.value = message;
     _bannerTimer?.cancel();
     _bannerTimer = Timer(const Duration(seconds: 3), () {
-      if (!_disposed && _statusBanner == message) {
-        _statusBanner = null;
-        notifyListeners();
+      if (!_disposed && bannerNotifier.value == message) {
+        bannerNotifier.value = null;
       }
     });
   }
@@ -1343,6 +1373,7 @@ class BrowserController extends ChangeNotifier {
       _bottomBarHidden = _settings.compactMode;
       _zapperActive = false;
       progressNotifier.value = tab.isHomePage ? 0 : 10;
+      blockedCountNotifier.value = 0;
       if (tab.isHomePage) {
         await _bridge.deactivatePrimary();
       } else {
@@ -1392,6 +1423,7 @@ class BrowserController extends ChangeNotifier {
     final updated = activeTab;
     progressNotifier.value =
         updated.isHomePage ? 0 : (updated.isLoading ? updated.progress : 100);
+    blockedCountNotifier.value = updated.trackersBlocked;
     if (updated.isHomePage) {
       await _bridge.deactivatePrimary();
     } else if (!isSpaceCurrentlyLocked(activeSpace)) {
@@ -1509,12 +1541,18 @@ class BrowserController extends ChangeNotifier {
     if (_splitTabId == tabId) {
       await closeSplitView();
     }
+    if (_mediaTabId == tabId) {
+      _isMediaPlaying = false;
+      _isMediaMuted = false;
+      _mediaTabId = '';
+    }
 
     await _bridge.closeTab(tabId);
 
     final fallbackSpaceId = tab.isEssential ? _activeSpaceId : tab.spaceId;
     if (_activeTabId == tabId) {
       progressNotifier.value = 0;
+      blockedCountNotifier.value = 0;
       _zapperActive = false;
       final remaining = tabsInSpace(fallbackSpaceId);
       if (remaining.isEmpty) {
@@ -1996,7 +2034,24 @@ class BrowserController extends ChangeNotifier {
 
     // Zen Slash Commands in Floating URL Bar
     if (q.startsWith('/')) {
+      // Direct Quick Lookup: `/glance <url or query>` opens floating Glance mini-window
+      if (q.startsWith('/glance ') && query.trim().length > 8) {
+        final target = query.trim().substring(8).trim();
+        final resolvedGlance = resolveInputToUrl(target);
+        results.add(OmniboxSuggestion(
+          type: 'command',
+          title: 'Quick Glance "$target"',
+          subtitle: 'Open in floating Little-Zen mini-window',
+          url: resolvedGlance,
+          commandId: 'glance',
+        ));
+        return results;
+      }
       const commands = [
+        ('glance', '/glance', 'Quick Lookup floating mini-window'),
+        ('pdf', '/pdf', 'Save current page as PDF to Downloads'),
+        ('print', '/print', 'Print current page'),
+        ('share', '/share', 'Share clean link (strip trackers)'),
         ('compact', '/compact', 'Toggle Zen Compact Mode'),
         ('split', '/split', 'Split View with another tab'),
         ('sleep', '/sleep', 'Unload inactive tabs to save RAM'),
@@ -2126,6 +2181,7 @@ class BrowserController extends ChangeNotifier {
 
     if (url == kHomeUrl) {
       progressNotifier.value = 0;
+      blockedCountNotifier.value = 0;
       _zapperActive = false;
       _updateTab(
         tab.id,
@@ -2135,6 +2191,8 @@ class BrowserController extends ChangeNotifier {
           isLoading: false,
           progress: 0,
           isReaderMode: false,
+          trackersBlocked: 0,
+          blockedDomains: const [],
         ),
       );
       await _bridge.deactivatePrimary();
@@ -2143,6 +2201,7 @@ class BrowserController extends ChangeNotifier {
 
     final wasHome = tab.isHomePage || tab.isSleeping;
     progressNotifier.value = 10;
+    blockedCountNotifier.value = 0;
     _zapperActive = false;
     _updateTab(
       tab.id,
@@ -2153,6 +2212,8 @@ class BrowserController extends ChangeNotifier {
         progress: 10,
         isSleeping: false,
         isReaderMode: false,
+        trackersBlocked: 0,
+        blockedDomains: const [],
         lastActiveAt: DateTime.now().millisecondsSinceEpoch,
       ),
     );
@@ -2203,6 +2264,124 @@ class BrowserController extends ChangeNotifier {
     await _bridge.youtubeCmd('setLoop', value: _youtubeLoop);
     showBanner(_youtubeLoop ? 'Video loop ON' : 'Video loop OFF');
     notifyListeners();
+  }
+
+  /// Native GeckoSession MediaSession playback/mute control for background media bar & tab badges.
+  Future<void> mediaControl(String command) async {
+    if (command == 'toggleMute') {
+      _isMediaMuted = !_isMediaMuted;
+      notifyListeners();
+    } else if (command == 'pause') {
+      _isMediaPlaying = false;
+      notifyListeners();
+    } else if (command == 'play') {
+      _isMediaPlaying = true;
+      notifyListeners();
+    } else if (command == 'togglePlayPause') {
+      _isMediaPlaying = !_isMediaPlaying;
+      notifyListeners();
+    } else if (command == 'stop') {
+      _isMediaPlaying = false;
+      _isMediaMuted = false;
+      _mediaTabId = '';
+      notifyListeners();
+    }
+    await _bridge.mediaControl(command);
+  }
+
+  /// Export active webpage as PDF into Android Downloads using real GeckoSession.saveAsPdf().
+  Future<bool> saveCurrentPageAsPdf() async {
+    if (activeTab.isHomePage) {
+      showBanner('Open a webpage first to save as PDF');
+      return false;
+    }
+    showBanner('Exporting page as PDF...');
+    final res = await _bridge.savePageAsPdf(
+      tabId: _activeTabId,
+      title: activeTab.displayTitle,
+    );
+    if (res['ok'] == true) {
+      final filename = res['filename'] as String? ?? 'page.pdf';
+      final filePath = res['filePath'] as String? ?? '';
+      final bytes = (res['bytes'] as num?)?.toInt() ?? 0;
+      _downloads.insert(
+        0,
+        DownloadItem(
+          id: _genId('pdf'),
+          filename: filename,
+          url: activeTab.url,
+          mimeType: 'application/pdf',
+          status: 'completed',
+          progress: 100,
+          downloadedBytes: bytes,
+          totalBytes: bytes,
+          filePath: filePath,
+          startedAt: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+      _schedulePersist();
+      notifyListeners();
+      showBanner('Saved PDF: $filename');
+      return true;
+    }
+    showBanner(res['error'] as String? ?? 'Could not export PDF');
+    return false;
+  }
+
+  /// Opens Android Print Framework dialog for active page via real GeckoSession.printPageContent().
+  Future<bool> printCurrentPage() async {
+    if (activeTab.isHomePage) {
+      showBanner('Open a webpage first to print');
+      return false;
+    }
+    final ok = await _bridge.printPage(_activeTabId);
+    if (!ok) {
+      showBanner('Printing unavailable for this page');
+    }
+    return ok;
+  }
+
+  /// Shares tracking-stripped clean URL via native Android share sheet.
+  Future<void> shareCurrentPage() async {
+    if (activeTab.isHomePage) return;
+    final cleaned = cleanUrl(activeTab.url);
+    final stripped = cleaned != activeTab.url;
+    await _bridge.shareText(
+      title: activeTab.displayTitle,
+      text: cleaned,
+    );
+    if (stripped) {
+      showBanner('Sharing clean link (trackers stripped)');
+    }
+  }
+
+  /// Instant Per-Site Zoom (70% - 170%), persisted per domain via Zen Boosts.
+  int get currentSiteZoom {
+    final host = hostOf(activeTab.url);
+    if (host.isEmpty) return 100;
+    final b = _boosts[host];
+    return (b != null && b.enabled) ? b.fontScale : 100;
+  }
+
+  Future<void> adjustCurrentSiteZoom(int delta) async {
+    final host = hostOf(activeTab.url);
+    if (host.isEmpty) return;
+    final current = boostForHost(host);
+    final baseScale = current.enabled ? current.fontScale : 100;
+    final nextScale = (baseScale + delta).clamp(70, 170);
+    await saveBoostForHost(
+      host,
+      current.copyWith(enabled: true, fontScale: nextScale),
+    );
+    showBanner('Zoom $nextScale% for $host');
+  }
+
+  Future<void> resetCurrentSiteZoom() async {
+    final host = hostOf(activeTab.url);
+    if (host.isEmpty) return;
+    final current = boostForHost(host);
+    await saveBoostForHost(host, current.copyWith(fontScale: 100));
+    showBanner('Zoom reset to 100% for $host');
   }
 
   Future<void> goBack() async {
@@ -2594,6 +2773,7 @@ class BrowserController extends ChangeNotifier {
     final mediaChanged =
         next.youtubeBackgroundPlay != _settings.youtubeBackgroundPlay ||
             next.youtubeAutoPip != _settings.youtubeAutoPip;
+    final dohChanged = next.dohProvider != _settings.dohProvider;
 
     _settings = next;
     if (themeChanged) {
@@ -2606,6 +2786,7 @@ class BrowserController extends ChangeNotifier {
     notifyListeners();
 
     if (privacyChanged) await _syncPrivacyToEngine();
+    if (dohChanged) await _bridge.setDohConfig(next.dohProvider);
     if (themeChanged) await _syncViewportBackgroundColor();
     if (coreExtChanged) await _syncCoreExtensionConfig();
     if (mediaChanged) {
@@ -2684,6 +2865,8 @@ class BrowserController extends ChangeNotifier {
     _spaceRelockTimer?.cancel();
     themeNotifier.dispose();
     progressNotifier.dispose();
+    blockedCountNotifier.dispose();
+    bannerNotifier.dispose();
     super.dispose();
   }
 }

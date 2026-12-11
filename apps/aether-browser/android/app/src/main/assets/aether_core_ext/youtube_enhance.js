@@ -202,34 +202,70 @@
     return videos.find((v) => !v.paused && v.readyState > 1) || videos[0];
   }
 
-  // --- 3. Single Clean Ad Skipper (restores mute state once ad finishes) ---
-  function startAdAndNagSweeper() {
-    setInterval(() => {
-      if (cfg.adBlockEnabled && !isSiteAllowlisted()) {
-        const skip = document.querySelector(
-          '.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern, button[class*="skip-ad"]'
-        );
-        if (skip) skip.click();
+  // --- 3. Event-Driven Ad & Nag Guard (Zero Idle CPU Polling!) ---
+  let sweepScheduled = false;
+  let adCheckTimer = null;
 
-        const adVideo = document.querySelector('.ad-showing video, .ad-interrupting video');
-        if (adVideo && Number.isFinite(adVideo.duration) && adVideo.duration > 0) {
-          if (wasMutedBeforeAd === null) {
-            wasMutedBeforeAd = adVideo.muted;
-          }
-          adVideo.muted = true;
-          adVideo.currentTime = adVideo.duration;
-        } else if (wasMutedBeforeAd !== null) {
-          const v = getActiveVideo();
-          if (v) v.muted = wasMutedBeforeAd;
-          wasMutedBeforeAd = null;
+  function runAdAndNagSweep() {
+    sweepScheduled = false;
+    let adActive = false;
+
+    if (cfg.adBlockEnabled && !isSiteAllowlisted()) {
+      const skip = document.querySelector(
+        '.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern, button[class*="skip-ad"]'
+      );
+      if (skip) skip.click();
+
+      const adVideo = document.querySelector('.ad-showing video, .ad-interrupting video');
+      if (adVideo && Number.isFinite(adVideo.duration) && adVideo.duration > 0) {
+        adActive = true;
+        if (wasMutedBeforeAd === null) {
+          wasMutedBeforeAd = adVideo.muted;
         }
+        adVideo.muted = true;
+        adVideo.currentTime = adVideo.duration;
+      } else if (wasMutedBeforeAd !== null) {
+        const v = getActiveVideo();
+        if (v) v.muted = wasMutedBeforeAd;
+        wasMutedBeforeAd = null;
       }
+    }
 
-      if (cfg.youtubeAppMode) {
-        const confirmBtn = document.querySelector('yt-confirm-dialog-renderer #confirm-button button');
-        if (confirmBtn) confirmBtn.click();
+    if (cfg.youtubeAppMode) {
+      const confirmBtn = document.querySelector('yt-confirm-dialog-renderer #confirm-button button');
+      if (confirmBtn) confirmBtn.click();
+    }
+
+    // Only poll rapidly while an ad is actively interrupting playback
+    if (adActive) {
+      if (!adCheckTimer) {
+        adCheckTimer = setTimeout(() => {
+          adCheckTimer = null;
+          runAdAndNagSweep();
+        }, 250);
       }
-    }, 550);
+    }
+  }
+
+  function scheduleSweep() {
+    if (sweepScheduled) return;
+    sweepScheduled = true;
+    setTimeout(runAdAndNagSweep, 180);
+  }
+
+  function startAdAndNagSweeper() {
+    runAdAndNagSweep();
+    try {
+      const obs = new MutationObserver(scheduleSweep);
+      obs.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['class']
+      });
+    } catch (_) {
+      setInterval(runAdAndNagSweep, 1200);
+    }
   }
 
   function syncFromConfig(next) {

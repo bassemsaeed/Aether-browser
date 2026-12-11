@@ -6,7 +6,7 @@ A unified multi-app repository hosting custom mobile & desktop apps, each cleanl
 
 | App | Platform | Engine / Stack | Latest Release |
 | :--- | :--- | :--- | :--- |
-| [**Aether Browser**](apps/aether-browser/) | Android (API 26+) | Flutter + Mozilla GeckoView 162 | [v1.2.0 APKs](https://github.com/bassemsaeed/Aether-browser/releases/tag/aether-browser-v1.2.0) |
+| [**Aether Browser**](apps/aether-browser/) | Android (API 26+) | Flutter + Mozilla GeckoView 162 | [v1.3.0 APKs](https://github.com/bassemsaeed/Aether-browser/releases/tag/aether-browser-v1.3.0) |
 
 ## Repository Layout
 
