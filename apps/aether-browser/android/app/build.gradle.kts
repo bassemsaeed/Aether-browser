@@ -22,17 +22,23 @@ android {
         targetSdk = 35
         versionCode = flutter.versionCode
         versionName = flutter.versionName
-        // Keep only English Android resource strings (strips ~80 unused AndroidX/library locales).
-        resourceConfigurations += listOf("en")
     }
 
     buildFeatures {
         buildConfig = true
     }
 
+    signingConfigs {
+        getByName("debug") {
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+        }
+    }
+
     packaging {
         jniLibs {
-            // Compress libxul.so & libflutter.so inside sideload APKs to keep split APKs ~70–85 MB
+            // Compress libxul.so & libflutter.so inside sideload APKs to keep split APKs ~95-100 MiB
             // (cuts APK size by >60%). Pass -Paether.uncompressedJniLibs=true for Play Store AABs.
             useLegacyPackaging = (project.findProperty("aether.uncompressedJniLibs") as? String)?.toBoolean() != true
         }
@@ -41,14 +47,8 @@ android {
                 "META-INF/DEPENDENCIES",
                 "META-INF/LICENSE*",
                 "META-INF/NOTICE*",
-                "META-INF/AL2.0",
-                "META-INF/LGPL2.1",
                 "META-INF/*.kotlin_module",
-                "META-INF/*.version",
-                "META-INF/androidx/**/LICENSE.txt",
-                "kotlin/**/*.kotlin_builtins",
-                "kotlin/*.kotlin_builtins",
-                "DebugProbesKt.bin"
+                "kotlin/**/*.kotlin_builtins"
             )
         }
     }
