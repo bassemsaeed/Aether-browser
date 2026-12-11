@@ -28,14 +28,6 @@ android {
         buildConfig = true
     }
 
-    signingConfigs {
-        getByName("debug") {
-            enableV1Signing = false
-            enableV2Signing = true
-            enableV3Signing = true
-        }
-    }
-
     packaging {
         jniLibs {
             // Compress libxul.so & libflutter.so inside sideload APKs to keep split APKs ~95-100 MiB
