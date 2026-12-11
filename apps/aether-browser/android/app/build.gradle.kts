@@ -22,6 +22,8 @@ android {
         targetSdk = 35
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        // Keep only English Android resource strings (strips ~80 unused AndroidX/library locales).
+        resourceConfigurations += listOf("en")
     }
 
     buildFeatures {
@@ -30,18 +32,23 @@ android {
 
     packaging {
         jniLibs {
-            // Uncompressed 16 KB page-aligned .so files enable direct APK mmap() on Android 15/16
-            // (faster cold launches, ~100 MB less on-device storage; pass -Paether.compressJniLibs=true
-            // for smaller compressed sideload APKs).
-            useLegacyPackaging = (project.findProperty("aether.compressJniLibs") as? String)?.toBoolean() == true
+            // Compress libxul.so & libflutter.so inside sideload APKs to keep split APKs ~70–85 MB
+            // (cuts APK size by >60%). Pass -Paether.uncompressedJniLibs=true for Play Store AABs.
+            useLegacyPackaging = (project.findProperty("aether.uncompressedJniLibs") as? String)?.toBoolean() != true
         }
         resources {
             excludes += setOf(
                 "META-INF/DEPENDENCIES",
                 "META-INF/LICENSE*",
                 "META-INF/NOTICE*",
+                "META-INF/AL2.0",
+                "META-INF/LGPL2.1",
                 "META-INF/*.kotlin_module",
-                "kotlin/**/*.kotlin_builtins"
+                "META-INF/*.version",
+                "META-INF/androidx/**/LICENSE.txt",
+                "kotlin/**/*.kotlin_builtins",
+                "kotlin/*.kotlin_builtins",
+                "DebugProbesKt.bin"
             )
         }
     }

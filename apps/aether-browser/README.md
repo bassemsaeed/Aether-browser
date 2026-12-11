@@ -12,10 +12,10 @@ A clean, Zen-inspired Android browser powered by **Flutter** and **Mozilla Gecko
 - **Workspaces with Container Isolation, Locked Spaces & Space Routing:** Separate cookie jars per Space via GeckoView `contextId`, PIN-locked Spaces with 5-minute auto-relock, and regex domain auto-routing.
 - **True Split View & Zen Glance:** Dual live GeckoView panes (stacked or side-by-side with draggable splitter) and floating **Glance** link previews that expand into full tabs with zero reload.
 - **Compact Mode & Floating Slash Command Bar:** Edge-to-edge distraction-free mode plus a translucent Spotlight bar supporting `/compact`, `/split`, `/sleep`, `/sweep`, `/zap`, `/reader`, `/dark`, and `/lock`.
-- **Built-in Aether Shield (uBlock-Class Ad Blocker):** Synchronous MV2 `webRequestBlocking` network blocking + cosmetic filtering + YouTube ad guard + custom uBlock-syntax rules (`||domain.com^`, `##.selector`) + per-site power toggle + GeckoView Strict ETP & HTTPS-Only.
+- **Built-in Aether Shield (uBlock-Class Ad Blocker):** In-process `declarativeNetRequest` network blocking + user-origin cosmetic filtering + scoped YouTube ad guard + custom uBlock-syntax rules (`||domain.com^`, `##.selector`) + per-site power toggle + GeckoView Strict ETP & HTTPS-Only.
 - **Zen Boosts & Element Zapper:** Per-site font, text scale, brightness, contrast, Force Dark, custom CSS, and tap-to-zap annoyance remover.
 - **Real Firefox WebExtensions:** One-tap curated store (uBlock Origin, Dark Reader, SponsorBlock, Consent-O-Matic, Violentmonkey, Privacy Badger) + `.xpi` install support on `addons.mozilla.org`.
-- **Memory & APK Optimizations:** Automatic idle tab unloader (`SessionState` save/restore), `lowMemoryDetection`, background media suspension, R8 shrinking, and compressed split-per-ABI APKs.
+- **Memory & APK Optimizations:** Automatic idle tab unloader (disk-backed `SessionState` save/restore), `onTrimMemory()` eviction, `lowMemoryDetection`, selective background media suspension, tightened R8 shrinking, and compressed split-per-ABI APKs.
 
 ## Installing on Android
 
@@ -31,5 +31,5 @@ Requires Android 8.0 (API 26) or newer.
 ```bash
 flutter pub get
 flutter test
-flutter build apk --release --split-per-abi
+flutter build apk --release --split-per-abi --obfuscate --split-debug-info=build/app/outputs/symbols
 ```
