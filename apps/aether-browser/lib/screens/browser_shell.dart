@@ -40,6 +40,7 @@ class _BrowserShellState extends State<BrowserShell> {
       ValueNotifier<double?>(null);
 
   bool _omniboxOpen = false;
+  String? _omniboxTargetTabId;
   final TextEditingController _findCtrl = TextEditingController();
   Timer? _findDebounce;
   String? _shownPromptId;
@@ -80,7 +81,9 @@ class _BrowserShellState extends State<BrowserShell> {
     final ctrl = widget.controller;
 
     final installReq = ctrl.pendingExtensionInstall;
-    if (installReq != null && installReq.requestId != _shownInstallId) {
+    if (installReq == null) {
+      _shownInstallId = null;
+    } else if (installReq.requestId != _shownInstallId) {
       _shownInstallId = installReq.requestId;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _showExtensionInstallDialog(installReq);
@@ -88,7 +91,9 @@ class _BrowserShellState extends State<BrowserShell> {
     }
 
     final jsPrompt = ctrl.pendingJsPrompt;
-    if (jsPrompt != null && jsPrompt.promptId != _shownPromptId) {
+    if (jsPrompt == null) {
+      _shownPromptId = null;
+    } else if (jsPrompt.promptId != _shownPromptId) {
       _shownPromptId = jsPrompt.promptId;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _showJsPromptDialog(jsPrompt);
@@ -96,7 +101,9 @@ class _BrowserShellState extends State<BrowserShell> {
     }
 
     final ctxMenu = ctrl.pendingContextMenu;
-    if (ctxMenu != null && ctxMenu != _shownContextMenu) {
+    if (ctxMenu == null) {
+      _shownContextMenu = null;
+    } else if (ctxMenu != _shownContextMenu) {
       _shownContextMenu = ctxMenu;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _showPageContextMenu(ctxMenu);
@@ -122,14 +129,20 @@ class _BrowserShellState extends State<BrowserShell> {
     }
   }
 
-  void _openOmnibox() {
-    if (_omniboxOpen) return;
-    setState(() => _omniboxOpen = true);
+  void _openOmnibox({String? targetTabId}) {
+    if (_omniboxOpen && _omniboxTargetTabId == targetTabId) return;
+    setState(() {
+      _omniboxOpen = true;
+      _omniboxTargetTabId = targetTabId;
+    });
   }
 
   void _closeOmnibox() {
     if (!_omniboxOpen) return;
-    setState(() => _omniboxOpen = false);
+    setState(() {
+      _omniboxOpen = false;
+      _omniboxTargetTabId = null;
+    });
   }
 
   void _openTabStudio() =>
@@ -236,8 +249,31 @@ class _BrowserShellState extends State<BrowserShell> {
           canPop: false,
           onPopInvokedWithResult: (didPop, _) async {
             if (didPop) return;
+            final scaffoldState = _scaffoldKey.currentState;
+            if (scaffoldState != null) {
+              if (scaffoldState.isDrawerOpen) {
+                scaffoldState.closeDrawer();
+                return;
+              }
+              if (scaffoldState.isEndDrawerOpen) {
+                scaffoldState.closeEndDrawer();
+                return;
+              }
+            }
+            if (ctrl.isExtensionPopupOpen) {
+              await ctrl.closeExtensionPopup();
+              return;
+            }
+            if (ctrl.isFullScreen) {
+              await ctrl.exitFullScreen();
+              return;
+            }
             if (ctrl.isGlanceOpen) {
-              await ctrl.closeGlance();
+              if (ctrl.glanceCanGoBack) {
+                await ctrl.goBackInGlance();
+              } else {
+                await ctrl.closeGlance();
+              }
               return;
             }
             if (_omniboxOpen) {
@@ -250,8 +286,19 @@ class _BrowserShellState extends State<BrowserShell> {
             }
             final tab = ctrl.activeTab;
             final lockedNow = ctrl.isSpaceCurrentlyLocked(ctrl.activeSpace);
+            if (!lockedNow && tab.isReaderMode) {
+              await ctrl.toggleReaderMode();
+              return;
+            }
             if (!lockedNow && !tab.isHomePage && tab.canGoBack) {
               await ctrl.goBack();
+              return;
+            }
+            if (!lockedNow &&
+                !tab.isHomePage &&
+                tab.parentTabId != null &&
+                ctrl.hasTab(tab.parentTabId!)) {
+              await ctrl.closeTab(tab.id);
               return;
             }
             if (!lockedNow && !tab.isHomePage) {
@@ -332,6 +379,7 @@ class _BrowserShellState extends State<BrowserShell> {
                       if (!isPip && _omniboxOpen)
                         OmniboxOverlay(
                           controller: ctrl,
+                          targetTabId: _omniboxTargetTabId,
                           onClose: _closeOmnibox,
                           onCommand: _handleSlashCommand,
                         ),
@@ -585,7 +633,8 @@ class _BrowserShellState extends State<BrowserShell> {
                         if (secondaryTab.isHomePage)
                           Center(
                             child: FilledButton(
-                              onPressed: _openOmnibox,
+                              onPressed: () =>
+                                  _openOmnibox(targetTabId: secondaryTab.id),
                               child: const Text('Load page in Split Pane'),
                             ),
                           ),
@@ -1630,9 +1679,17 @@ class _BrowserShellState extends State<BrowserShell> {
 
   void _showSplitTabPicker(BuildContext context) {
     final ctrl = widget.controller;
-    final candidates = ctrl.allTabs
-        .where((t) => t.id != ctrl.activeTabId && !t.isHomePage)
-        .toList();
+    final activeIsPrivate = ctrl.activeSpace.isPrivate;
+    final candidates = ctrl.allTabs.where((t) {
+      if (t.id == ctrl.activeTabId || t.isHomePage) return false;
+      if (t.isPrivate != activeIsPrivate) return false;
+      final sp = ctrl.spaces.firstWhere(
+        (s) => s.id == t.spaceId,
+        orElse: () => ctrl.activeSpace,
+      );
+      if (ctrl.isSpaceCurrentlyLocked(sp)) return false;
+      return true;
+    }).toList();
 
     ctrl.setEngineOverlayHidden(true);
     showModalBottomSheet<void>(
@@ -1674,6 +1731,7 @@ class _BrowserShellState extends State<BrowserShell> {
 
   void _showExtensionInstallDialog(PendingExtensionInstall req) {
     final ctrl = widget.controller;
+    bool responded = false;
     ctrl.setEngineOverlayHidden(true);
     showDialog<void>(
       context: context,
@@ -1711,6 +1769,7 @@ class _BrowserShellState extends State<BrowserShell> {
         actions: [
           TextButton(
             onPressed: () {
+              responded = true;
               Navigator.pop(ctx);
               ctrl.respondExtensionInstall(false);
             },
@@ -1718,6 +1777,7 @@ class _BrowserShellState extends State<BrowserShell> {
           ),
           FilledButton(
             onPressed: () {
+              responded = true;
               Navigator.pop(ctx);
               ctrl.respondExtensionInstall(true);
             },
@@ -1725,12 +1785,18 @@ class _BrowserShellState extends State<BrowserShell> {
           ),
         ],
       ),
-    ).whenComplete(() => ctrl.setEngineOverlayHidden(false));
+    ).whenComplete(() {
+      if (!responded) {
+        ctrl.respondExtensionInstall(false);
+      }
+      ctrl.setEngineOverlayHidden(false);
+    });
   }
 
   void _showJsPromptDialog(PendingJsPrompt prompt) {
     final ctrl = widget.controller;
     final inputCtrl = TextEditingController(text: prompt.defaultValue);
+    bool responded = false;
     ctrl.setEngineOverlayHidden(true);
 
     showDialog<void>(
@@ -1745,6 +1811,7 @@ class _BrowserShellState extends State<BrowserShell> {
               for (int i = 0; i < prompt.choices.length; i++)
                 SimpleDialogOption(
                   onPressed: () {
+                    responded = true;
                     Navigator.pop(ctx);
                     ctrl.respondJsPrompt(confirmed: true, choiceIndex: i);
                   },
@@ -1756,6 +1823,7 @@ class _BrowserShellState extends State<BrowserShell> {
               const Divider(height: 8),
               SimpleDialogOption(
                 onPressed: () {
+                  responded = true;
                   Navigator.pop(ctx);
                   ctrl.respondJsPrompt(confirmed: false);
                 },
@@ -1790,6 +1858,7 @@ class _BrowserShellState extends State<BrowserShell> {
             if (prompt.type != 'alert')
               TextButton(
                 onPressed: () {
+                  responded = true;
                   Navigator.pop(ctx);
                   ctrl.respondJsPrompt(confirmed: false);
                 },
@@ -1797,6 +1866,7 @@ class _BrowserShellState extends State<BrowserShell> {
               ),
             FilledButton(
               onPressed: () {
+                responded = true;
                 Navigator.pop(ctx);
                 ctrl.respondJsPrompt(
                   confirmed: true,
@@ -1809,6 +1879,9 @@ class _BrowserShellState extends State<BrowserShell> {
         );
       },
     ).whenComplete(() {
+      if (!responded) {
+        ctrl.respondJsPrompt(confirmed: false);
+      }
       inputCtrl.dispose();
       ctrl.setEngineOverlayHidden(false);
     });
@@ -1942,7 +2015,7 @@ class _CompactRevealPill extends StatelessWidget {
             if (isCompactMode) {
               onOpenOmnibox();
             } else {
-              controller.setBottomBarHidden(false);
+              controller.setBottomBarHidden(false, syncEngine: true);
             }
           },
           onLongPress: () {

@@ -49,7 +49,9 @@ let config = {
 
 let allowlistedSet = new Set();
 let customBlockedDomains = new Set();
+let customAllowedDomains = new Set();
 let customUrlFilters = []; // ASCII urlFilter strings for DNR
+let customAllowUrlFilters = []; // ASCII @@ exception urlFilter strings for DNR
 let customUrlRegexes = []; // fallback RegExp[] for non-DNR
 let customCosmeticRules = []; // { host: string | '*', selector: string }
 const tabHosts = new Map(); // tabId -> main-frame hostname (fallback mode only)
@@ -201,15 +203,19 @@ function rebuildAllowlistCache() {
   allowlistedSet = next;
 }
 
-function rebuildFilterRulesCache() {
+function rebuildFilterRulesCache(forceRegexes = false) {
   customBlockedDomains = new Set();
+  customAllowedDomains = new Set();
   customUrlFilters = [];
+  customAllowUrlFilters = [];
   customUrlRegexes = [];
   customCosmeticRules = [];
 
   for (const raw of (config.customFilterRules || [])) {
     const line = String(raw || '').trim();
     if (!line || line.length > 512 || line.startsWith('!') || line.startsWith('# ')) continue;
+    // Ignore cosmetic exception rules (#@#) so they don't become network block rules
+    if (line.includes('#@#')) continue;
     // Cosmetic rule: example.com##.selector or ##.selector
     const cosIdx = line.indexOf('##');
     if (cosIdx >= 0) {
@@ -220,28 +226,45 @@ function rebuildFilterRulesCache() {
       }
       continue;
     }
+    // Exception rule: @@||domain.com^ or @@pattern
+    if (line.startsWith('@@')) {
+      const rest = line.slice(2).split('$')[0].trim();
+      if (!rest) continue;
+      if (rest.startsWith('||')) {
+        const dom = normalizeHostKey(rest.slice(2).replace(/[\^\/].*$/, ''));
+        if (dom && isCanonicalAsciiDomain(dom)) {
+          customAllowedDomains.add(dom);
+        }
+      } else if (isAsciiString(rest) && !rest.startsWith('||*')) {
+        customAllowUrlFilters.push(rest);
+      }
+      continue;
+    }
+    // Strip unsupported ABP $option suffixes safely
+    const cleanNet = line.split('$')[0].trim();
+    if (!cleanNet) continue;
     // Domain block rule: ||domain.com^
-    if (line.startsWith('||')) {
-      const dom = normalizeHostKey(line.slice(2).replace(/[\^\/].*$/, ''));
+    if (cleanNet.startsWith('||')) {
+      const dom = normalizeHostKey(cleanNet.slice(2).replace(/[\^\/].*$/, ''));
       if (dom && isCanonicalAsciiDomain(dom)) {
         customBlockedDomains.add(dom);
       }
       continue;
     }
-    // Simple substring/wildcard URL rule
-    if (isAsciiString(line) && !line.startsWith('||*')) {
-      customUrlFilters.push(line);
+    // Simple substring/wildcard URL rule (skip raw /regex/ rules for DNR urlFilter)
+    if (isAsciiString(cleanNet) && !cleanNet.startsWith('||*') && !(cleanNet.startsWith('/') && cleanNet.endsWith('/'))) {
+      customUrlFilters.push(cleanNet);
     }
-    if (!HAS_DNR) {
-      const re = compileSafeWildcardRegex(line, false);
+    if (!HAS_DNR || forceRegexes) {
+      const re = compileSafeWildcardRegex(cleanNet, false);
       if (re) customUrlRegexes.push(re);
     }
   }
 }
 
-function rebuildAllFilterCaches() {
+function rebuildAllFilterCaches(forceRegexes = false) {
   rebuildAllowlistCache();
-  rebuildFilterRulesCache();
+  rebuildFilterRulesCache(forceRegexes);
 }
 
 // --- Primary Network Ad-Blocker: Gecko In-Process declarativeNetRequest (0 Extension IPC!) ---
@@ -256,15 +279,23 @@ function syncDnrRules() {
   const cleanCustomDomains = config.adBlockEnabled
     ? Array.from(customBlockedDomains).filter(isCanonicalAsciiDomain).sort()
     : [];
+  const cleanCustomAllowedDomains = config.adBlockEnabled
+    ? Array.from(customAllowedDomains).filter(isCanonicalAsciiDomain).sort()
+    : [];
   const activeCustomUrlFilters = config.adBlockEnabled
     ? customUrlFilters.slice(0, DNR_MAX_CUSTOM_URL_RULES)
+    : [];
+  const activeCustomAllowFilters = config.adBlockEnabled
+    ? customAllowUrlFilters.slice(0, 64)
     : [];
 
   const sig = JSON.stringify([
     config.adBlockEnabled,
     cleanAllowlist,
     cleanCustomDomains,
-    activeCustomUrlFilters
+    cleanCustomAllowedDomains,
+    activeCustomUrlFilters,
+    activeCustomAllowFilters
   ]);
   if (sig === lastDnrSignature) return;
   lastDnrSignature = sig;
@@ -278,13 +309,13 @@ function syncDnrRules() {
           : { disableRulesetIds: [STATIC_DNR_RULESET_ID] }
       );
 
-      // 2. Rebuild dynamic rules (allowlistedHosts + customFilterRules)
+      // 2. Rebuild core dynamic rules first (allowlist + domain blocks/exceptions) so a bad urlFilter never breaks them
       const existing = await browser.declarativeNetRequest.getDynamicRules();
       const removeRuleIds = existing.map((r) => r.id);
-      const addRules = [];
+      const coreRules = [];
 
       if (cleanAllowlist.length > 0) {
-        addRules.push({
+        coreRules.push({
           id: DNR_ALLOWLIST_FRAME_RULE_ID,
           priority: 100,
           action: { type: 'allowAllRequests' },
@@ -293,7 +324,7 @@ function syncDnrRules() {
             resourceTypes: ['main_frame', 'sub_frame']
           }
         });
-        addRules.push({
+        coreRules.push({
           id: DNR_ALLOWLIST_INITIATOR_RULE_ID,
           priority: 100,
           action: { type: 'allow' },
@@ -305,7 +336,7 @@ function syncDnrRules() {
       }
 
       if (cleanCustomDomains.length > 0) {
-        addRules.push({
+        coreRules.push({
           id: DNR_CUSTOM_DOMAINS_RULE_ID,
           priority: 2,
           action: { type: 'block' },
@@ -316,10 +347,31 @@ function syncDnrRules() {
         });
       }
 
+      if (cleanCustomAllowedDomains.length > 0) {
+        coreRules.push({
+          id: DNR_CUSTOM_DOMAINS_RULE_ID + 1,
+          priority: 50,
+          action: { type: 'allow' },
+          condition: {
+            requestDomains: cleanCustomAllowedDomains,
+            excludedResourceTypes: ['main_frame']
+          }
+        });
+      }
+
+      if (removeRuleIds.length > 0 || coreRules.length > 0) {
+        await browser.declarativeNetRequest.updateDynamicRules({
+          removeRuleIds,
+          addRules: coreRules
+        });
+      }
+
+      // 3. Apply custom urlFilter block/allow rules separately so 1 invalid rule cannot abort core rules
+      const urlRules = [];
       let nextCustomId = DNR_CUSTOM_URL_RULE_BASE_ID;
       for (const uf of activeCustomUrlFilters) {
         if (!uf || uf.startsWith('||*')) continue;
-        addRules.push({
+        urlRules.push({
           id: nextCustomId++,
           priority: 2,
           action: { type: 'block' },
@@ -330,15 +382,34 @@ function syncDnrRules() {
           }
         });
       }
-
-      if (removeRuleIds.length > 0 || addRules.length > 0) {
-        await browser.declarativeNetRequest.updateDynamicRules({
-          removeRuleIds,
-          addRules
+      for (const af of activeCustomAllowFilters) {
+        if (!af || af.startsWith('||*')) continue;
+        urlRules.push({
+          id: nextCustomId++,
+          priority: 50,
+          action: { type: 'allow' },
+          condition: {
+            urlFilter: af,
+            isUrlFilterCaseSensitive: false,
+            excludedResourceTypes: ['main_frame']
+          }
         });
       }
+      if (urlRules.length > 0) {
+        try {
+          await browser.declarativeNetRequest.updateDynamicRules({ addRules: urlRules });
+        } catch (_) {
+          // Retry one by one so valid rules still apply if one user rule has invalid syntax
+          for (const rule of urlRules) {
+            try {
+              await browser.declarativeNetRequest.updateDynamicRules({ addRules: [rule] });
+            } catch (__) {}
+          }
+        }
+      }
     } catch (_) {
-      // If DNR ever rejects unexpectedly on an older runtime, fall back cleanly
+      // If DNR ever rejects unexpectedly on an older runtime, rebuild fallback regexes & activate webRequest
+      rebuildFilterRulesCache(true);
       syncFallbackWebRequestListener(true);
     }
   });

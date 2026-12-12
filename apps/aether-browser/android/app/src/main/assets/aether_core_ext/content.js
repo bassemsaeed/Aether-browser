@@ -54,8 +54,7 @@
     }
   `;
 
-  // Note: Excludes <video> and [style*="background-image"] from double-inversion filter
-  // to preserve Android hardware SurfaceControl video overlay scanout and avoid Stylo substring scans.
+  // Counter-invert media elements (including <video>) so Force Dark never renders negative colors.
   const FORCE_DARK_CSS = `
     html[data-aether-dark="1"]:not([data-aether-reader="1"]) {
       filter: invert(0.92) hue-rotate(180deg) !important;
@@ -64,6 +63,7 @@
     }
     html[data-aether-dark="1"]:not([data-aether-reader="1"]) img,
     html[data-aether-dark="1"]:not([data-aether-reader="1"]) picture,
+    html[data-aether-dark="1"]:not([data-aether-reader="1"]) video,
     html[data-aether-dark="1"]:not([data-aether-reader="1"]) canvas,
     html[data-aether-dark="1"]:not([data-aether-reader="1"]) iframe,
     html[data-aether-dark="1"]:not([data-aether-reader="1"]) #aether-zapper-bar {
@@ -100,7 +100,7 @@
       const raw = (location.hostname || '').toLowerCase();
       return currentConfig.allowlistedHosts.some((entry) => {
         const e = String(entry).toLowerCase().replace(/^www\./, '');
-        return e === h || e === raw;
+        return e === h || e === raw || h.endsWith('.' + e);
       });
     }
     return Boolean(currentConfig.allowlisted);
@@ -189,12 +189,17 @@
 
   // --- Smart Force Dark ---
   function isPageAlreadyDark() {
+    const hadAttr = document.documentElement.getAttribute('data-aether-dark') === '1';
     try {
       // Zero-layout fast path: check <meta name="color-scheme" content="dark"> first
       const csMeta = document.querySelector('meta[name="color-scheme"]');
       if (csMeta) {
         const content = (csMeta.getAttribute('content') || '').toLowerCase();
         if (content.includes('dark') && !content.includes('light')) return true;
+      }
+      // Temporarily strip our own attribute so we never measure our injected #101216 / dark color-scheme!
+      if (hadAttr) {
+        document.documentElement.removeAttribute('data-aether-dark');
       }
       const checkEl = (el) => {
         if (!el) return null;
@@ -212,7 +217,12 @@
       if (h !== null) return h;
       const cs = getComputedStyle(document.documentElement).colorScheme;
       if (cs && cs.includes('dark') && !cs.includes('light')) return true;
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      if (hadAttr && forceDarkApplied) {
+        document.documentElement.setAttribute('data-aether-dark', '1');
+      }
+    }
     return false;
   }
 
@@ -650,6 +660,14 @@
       scheduleBadgeFrame();
     }, { passive: true });
 
+    const cancelPull = () => {
+      if (!pulling) return;
+      pulling = false;
+      pullDist = 0;
+      pendingHide = true;
+      scheduleBadgeFrame();
+    };
+
     const finishPull = () => {
       if (!pulling) return;
       const triggered = pullDist >= THRESHOLD;
@@ -665,7 +683,7 @@
     };
 
     window.addEventListener('touchend', finishPull, { passive: true });
-    window.addEventListener('touchcancel', finishPull, { passive: true });
+    window.addEventListener('touchcancel', cancelPull, { passive: true });
   }
 
   // Run at most once at DCL (meta-only, zero layout flush) + once post-load idle fallback if needed.

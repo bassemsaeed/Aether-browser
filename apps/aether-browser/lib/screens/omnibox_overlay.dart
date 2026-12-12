@@ -17,11 +17,13 @@ class OmniboxOverlay extends StatefulWidget {
     required this.controller,
     required this.onClose,
     required this.onCommand,
+    this.targetTabId,
   });
 
   final BrowserController controller;
   final VoidCallback onClose;
   final ValueChanged<String> onCommand;
+  final String? targetTabId;
 
   @override
   State<OmniboxOverlay> createState() => _OmniboxOverlayState();
@@ -36,7 +38,13 @@ class _OmniboxOverlayState extends State<OmniboxOverlay> {
   @override
   void initState() {
     super.initState();
-    final tab = widget.controller.activeTab;
+    final tab = widget.targetTabId != null
+        ? (widget.controller.allTabs.cast<BrowserTab?>().firstWhere(
+              (t) => t?.id == widget.targetTabId,
+              orElse: () => widget.controller.activeTab,
+            ) ??
+            widget.controller.activeTab)
+        : widget.controller.activeTab;
     final initialText = tab.isHomePage ? '' : tab.url;
     _textCtrl = TextEditingController(text: initialText);
     _engineIdNotifier = ValueNotifier<String>(
@@ -88,7 +96,11 @@ class _OmniboxOverlayState extends State<OmniboxOverlay> {
       }
     }
     widget.onClose();
-    widget.controller.navigateCurrentTab(trimmed);
+    if (widget.targetTabId != null) {
+      widget.controller.navigateTab(widget.targetTabId!, trimmed);
+    } else {
+      widget.controller.navigateCurrentTab(trimmed);
+    }
   }
 
   void _openInGlance(String input) {

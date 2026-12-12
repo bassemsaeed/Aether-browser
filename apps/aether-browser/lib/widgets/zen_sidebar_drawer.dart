@@ -1160,6 +1160,7 @@ class _ZenSidebarDrawerState extends State<ZenSidebarDrawer> {
                             size: 22,
                             borderRadius: 7,
                             opacity: dim,
+                            isPrivate: tab.isPrivate,
                           )
                         else
                           Container(
@@ -1374,7 +1375,7 @@ class _ZenSidebarDrawerState extends State<ZenSidebarDrawer> {
                   title: const Text('Reset to Pinned URL'),
                   onTap: () {
                     Navigator.pop(ctx);
-                    Navigator.pop(context);
+                    _closeDrawer(context);
                     ctrl.resetPinnedTabUrl(tab.id);
                   },
                 ),
@@ -1384,7 +1385,7 @@ class _ZenSidebarDrawerState extends State<ZenSidebarDrawer> {
                   title: const Text('Open in Split View'),
                   onTap: () {
                     Navigator.pop(ctx);
-                    Navigator.pop(context);
+                    _closeDrawer(context);
                     ctrl.openSplitViewWithTab(tab.id);
                   },
                 ),
@@ -1421,7 +1422,7 @@ class _ZenSidebarDrawerState extends State<ZenSidebarDrawer> {
                     Navigator.pop(ctx);
                     if (tab.isSleeping) {
                       ctrl.activateTab(tab.id);
-                      Navigator.pop(context);
+                      _closeDrawer(context);
                     } else {
                       ctrl.sleepTab(tab.id);
                     }
@@ -1572,7 +1573,7 @@ class _ZenSidebarDrawerState extends State<ZenSidebarDrawer> {
                 title: const Text('New Tab in Folder'),
                 onTap: () async {
                   Navigator.pop(ctx);
-                  Navigator.pop(context);
+                  _closeDrawer(context);
                   await ctrl.createTab(folderId: folder.id, activate: true);
                 },
               ),

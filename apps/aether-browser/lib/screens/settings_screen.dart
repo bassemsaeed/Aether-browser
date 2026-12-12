@@ -463,7 +463,7 @@ class SettingsScreen extends StatelessWidget {
   }
 
   void _showPinDialog(BuildContext context, BrowserSettings s) {
-    final pinCtrl = TextEditingController(text: s.spaceLockPin);
+    final pinCtrl = TextEditingController();
     showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -473,7 +473,10 @@ class SettingsScreen extends StatelessWidget {
           keyboardType: TextInputType.number,
           obscureText: true,
           autofocus: true,
-          decoration: const InputDecoration(labelText: 'PIN (4+ digits)'),
+          decoration: const InputDecoration(
+            labelText: 'New PIN (4+ digits)',
+            hintText: 'Enter a new 4+ digit PIN',
+          ),
         ),
         actions: [
           TextButton(
@@ -486,6 +489,8 @@ class SettingsScreen extends StatelessWidget {
               if (pin.length >= 4) {
                 controller.updateSettings(s.copyWith(spaceLockPin: pin));
                 controller.showBanner('Updated Space Lock PIN');
+              } else {
+                controller.showBanner('PIN must be at least 4 digits');
               }
               Navigator.pop(ctx);
             },

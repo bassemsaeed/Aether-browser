@@ -187,6 +187,18 @@ class GeckoBridge {
     await _invoke('deactivatePrimary');
   }
 
+  Future<void> exitFullScreen([String? tabId]) async {
+    await _invoke('exitFullScreen', tabId != null ? {'tabId': tabId} : null);
+  }
+
+  Future<void> setChromeHidden(bool hidden) async {
+    await _invoke('setChromeHidden', {'hidden': hidden});
+  }
+
+  Future<void> closeExtensionPopup() async {
+    await _invoke('closeExtensionPopup');
+  }
+
   Future<void> setViewportBackgroundColor(int color) async {
     await _invoke('setViewportBackgroundColor', {'color': color});
   }

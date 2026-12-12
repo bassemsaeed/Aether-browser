@@ -1,6 +1,7 @@
 package com.aether.aether_browser
 
 import android.Manifest
+import android.app.Activity
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
@@ -11,7 +12,16 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.drawable.Icon
+import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import android.print.PageRange
+import android.print.PrintAttributes
+import android.print.PrintDocumentAdapter
+import android.print.PrintDocumentInfo
+import android.print.PrintManager
 import android.util.Rational
 import androidx.lifecycle.Lifecycle
 import io.flutter.embedding.android.FlutterActivity
@@ -19,6 +29,8 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.renderer.FlutterUiDisplayListener
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import java.io.FileOutputStream
+import java.io.InputStream
 
 class MainActivity : FlutterActivity() {
 
@@ -26,6 +38,8 @@ class MainActivity : FlutterActivity() {
         private const val ACTION_PIP_CONTROL = "com.aether.aether_browser.PIP_CONTROL"
         private const val EXTRA_PIP_CMD = "cmd"
         private const val REQ_POST_NOTIFICATIONS = 4103
+        private const val REQ_WEB_PERMISSIONS = 4104
+        private const val REQ_FILE_PICKER = 4105
     }
 
     private var engineController: GeckoEngineController? = null
@@ -33,14 +47,19 @@ class MainActivity : FlutterActivity() {
     private var flutterUiDisplayListener: FlutterUiDisplayListener? = null
     private var pipReceiverRegistered = false
     private var requestedNotifPermission = false
+    private var pendingFilePickerCallback: ((Array<Uri>?) -> Unit)? = null
+    private var pendingWebPermissionCallback: ((Boolean) -> Unit)? = null
+
+    // Deduplicate setPictureInPictureParams to prevent PiP window/surface flicker loops
+    private var lastPipAutoEnter: Boolean? = null
+    private var lastPipWidth: Int = -1
+    private var lastPipHeight: Int = -1
+    private var lastPipPlaying: Boolean? = null
 
     private val pipReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val cmd = intent?.getStringExtra(EXTRA_PIP_CMD) ?: return
             engineController?.handleMediaControl(cmd)
-            if (isInPictureInPictureMode) {
-                updatePipParams()
-            }
         }
     }
 
@@ -61,6 +80,25 @@ class MainActivity : FlutterActivity() {
 
                 override fun ensureNotificationPermission() {
                     requestNotificationPermissionIfNeeded()
+                }
+
+                override fun launchFilePicker(
+                    mimeTypes: Array<String>,
+                    allowMultiple: Boolean,
+                    onResult: (Array<Uri>?) -> Unit
+                ) {
+                    launchSystemFilePicker(mimeTypes, allowMultiple, onResult)
+                }
+
+                override fun requestRuntimePermissions(
+                    permissions: Array<String>,
+                    onResult: (Boolean) -> Unit
+                ) {
+                    requestWebRuntimePermissions(permissions, onResult)
+                }
+
+                override fun printPdfStream(jobName: String, inputStream: InputStream): Boolean {
+                    return startSystemPrintJob(jobName, inputStream)
                 }
             }
         )
@@ -124,6 +162,153 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun requestWebRuntimePermissions(
+        permissions: Array<String>,
+        onResult: (Boolean) -> Unit
+    ) {
+        if (permissions.isEmpty()) {
+            onResult(true)
+            return
+        }
+        val missing = permissions.filter {
+            checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            onResult(true)
+            return
+        }
+        pendingWebPermissionCallback?.invoke(false)
+        pendingWebPermissionCallback = onResult
+        try {
+            requestPermissions(missing.toTypedArray(), REQ_WEB_PERMISSIONS)
+        } catch (_: Exception) {
+            pendingWebPermissionCallback = null
+            onResult(false)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_WEB_PERMISSIONS) {
+            val cb = pendingWebPermissionCallback
+            pendingWebPermissionCallback = null
+            val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+            cb?.invoke(granted)
+        }
+    }
+
+    private fun launchSystemFilePicker(
+        mimeTypes: Array<String>,
+        allowMultiple: Boolean,
+        onResult: (Array<Uri>?) -> Unit
+    ) {
+        pendingFilePickerCallback?.invoke(null)
+        pendingFilePickerCallback = onResult
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = if (mimeTypes.size == 1 && mimeTypes[0].contains("/")) mimeTypes[0] else "*/*"
+                val validMimes = mimeTypes.filter { it.contains("/") }.toTypedArray()
+                if (validMimes.size > 1) {
+                    putExtra(Intent.EXTRA_MIME_TYPES, validMimes)
+                }
+                if (allowMultiple) {
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                }
+            }
+            @Suppress("DEPRECATION")
+            startActivityForResult(Intent.createChooser(intent, "Select file"), REQ_FILE_PICKER)
+        } catch (_: Exception) {
+            pendingFilePickerCallback = null
+            onResult(null)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_FILE_PICKER) {
+            val cb = pendingFilePickerCallback
+            pendingFilePickerCallback = null
+            if (resultCode != Activity.RESULT_OK || data == null) {
+                cb?.invoke(null)
+                return
+            }
+            val uris = ArrayList<Uri>()
+            val clip = data.clipData
+            if (clip != null && clip.itemCount > 0) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i).uri?.let { uris.add(it) }
+                }
+            } else {
+                data.data?.let { uris.add(it) }
+            }
+            cb?.invoke(if (uris.isEmpty()) null else uris.toTypedArray())
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    private fun startSystemPrintJob(jobName: String, inputStream: InputStream): Boolean {
+        return try {
+            val pm = getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: run {
+                try { inputStream.close() } catch (_: Exception) {}
+                return false
+            }
+            val pdfBytes = inputStream.use { it.readBytes() }
+            if (pdfBytes.isEmpty()) return false
+            val safeJob = jobName.ifBlank { "Aether Browser Document" }.take(64)
+            val adapter = object : PrintDocumentAdapter() {
+                override fun onLayout(
+                    oldAttributes: PrintAttributes?,
+                    newAttributes: PrintAttributes?,
+                    cancellationSignal: CancellationSignal?,
+                    callback: LayoutResultCallback?,
+                    extras: Bundle?
+                ) {
+                    if (cancellationSignal?.isCanceled == true) {
+                        callback?.onLayoutCancelled()
+                        return
+                    }
+                    val info = PrintDocumentInfo.Builder("$safeJob.pdf")
+                        .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
+                        .setPageCount(PrintDocumentInfo.PAGE_COUNT_UNKNOWN)
+                        .build()
+                    callback?.onLayoutFinished(info, true)
+                }
+
+                override fun onWrite(
+                    pages: Array<out PageRange>?,
+                    destination: ParcelFileDescriptor?,
+                    cancellationSignal: CancellationSignal?,
+                    callback: WriteResultCallback?
+                ) {
+                    if (cancellationSignal?.isCanceled == true || destination == null) {
+                        callback?.onWriteCancelled()
+                        return
+                    }
+                    try {
+                        FileOutputStream(destination.fileDescriptor).use { out ->
+                            out.write(pdfBytes)
+                            out.flush()
+                        }
+                        callback?.onWriteFinished(arrayOf(PageRange.ALL_PAGES))
+                    } catch (e: Exception) {
+                        callback?.onWriteFailed(e.message)
+                    }
+                }
+            }
+            pm.print(safeJob, adapter, PrintAttributes.Builder().build())
+            true
+        } catch (_: Exception) {
+            try { inputStream.close() } catch (_: Exception) {}
+            false
+        }
+    }
+
     override fun onStart() {
         super.onStart()
         if (!pipReceiverRegistered) {
@@ -168,6 +353,10 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        pendingFilePickerCallback?.invoke(null)
+        pendingFilePickerCallback = null
+        pendingWebPermissionCallback?.invoke(false)
+        pendingWebPermissionCallback = null
         flutterUiDisplayListener?.let { listener ->
             try {
                 activeFlutterEngine?.renderer?.removeIsDisplayingFlutterUiListener(listener)
@@ -205,7 +394,7 @@ class MainActivity : FlutterActivity() {
         val isStarted = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
         engineController?.onPipModeChanged(isInPictureInPictureMode, isStarted)
         if (isInPictureInPictureMode) {
-            updatePipParams()
+            updatePipParams(force = true)
         }
     }
 
@@ -278,13 +467,25 @@ class MainActivity : FlutterActivity() {
     private fun updatePipParams(
         autoEnter: Boolean = engineController?.shouldAutoEnterPip() == true,
         width: Int = engineController?.videoAspectWidth ?: 16,
-        height: Int = engineController?.videoAspectHeight ?: 9
+        height: Int = engineController?.videoAspectHeight ?: 9,
+        force: Boolean = false
     ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            try {
-                setPictureInPictureParams(buildPipParams(autoEnter, width, height))
-            } catch (_: Exception) {}
+        val isPlaying = engineController?.isMediaPlaying == true
+        if (!force &&
+            lastPipAutoEnter == autoEnter &&
+            lastPipWidth == width &&
+            lastPipHeight == height &&
+            lastPipPlaying == isPlaying
+        ) {
+            return
         }
+        lastPipAutoEnter = autoEnter
+        lastPipWidth = width
+        lastPipHeight = height
+        lastPipPlaying = isPlaying
+        try {
+            setPictureInPictureParams(buildPipParams(autoEnter, width, height))
+        } catch (_: Exception) {}
     }
 
     private fun enterVideoPipMode(width: Int, height: Int): Boolean {

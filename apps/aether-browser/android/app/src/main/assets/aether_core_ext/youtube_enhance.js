@@ -40,12 +40,22 @@
   let lastPlayingAt = 0;
   let lastUserGestureAt = 0;
   let lastTransitionAt = 0;
+  let lastAutoResumeAt = 0;
   let autoResumeRetries = 0;
+  let autoResumeWindowTimestamps = [];
+  let pendingResumeTimer = null;
   let activeVideoEl = null;
 
   let playerObserver = null;
   let observedPlayer = null;
   let adCheckTimer = null;
+
+  function clearPendingResumeTimer() {
+    if (pendingResumeTimer !== null) {
+      clearTimeout(pendingResumeTimer);
+      pendingResumeTimer = null;
+    }
+  }
 
   function isActuallyHidden() {
     try {
@@ -135,18 +145,19 @@
   // --- 1. Main-World CSP/Trusted-Types-Safe Visibility & Event Protection ---
   function defineMainWorldGetter(target, prop, getterFn, pageWin) {
     if (!target) return false;
+    const scope = pageWin || window;
     try {
       if (typeof cloneInto === 'function' && pageWin && pageWin.Object && pageWin.Object.defineProperty) {
         const desc = cloneInto(
           { get: getterFn, enumerable: true, configurable: true },
-          window,
+          scope,
           { cloneFunctions: true }
         );
         pageWin.Object.defineProperty(target, prop, desc);
         return true;
       }
       const exported = typeof exportFunction === 'function'
-        ? exportFunction(getterFn, window)
+        ? exportFunction(getterFn, scope)
         : getterFn;
       Object.defineProperty(target, prop, {
         get: exported,
@@ -157,7 +168,7 @@
     } catch (_) {
       try {
         const exported = typeof exportFunction === 'function'
-          ? exportFunction(getterFn, window)
+          ? exportFunction(getterFn, scope)
           : getterFn;
         Object.defineProperty(target, prop, {
           get: exported,
@@ -173,18 +184,19 @@
 
   function defineMainWorldMethod(target, prop, fn, pageWin) {
     if (!target) return false;
+    const scope = pageWin || window;
     try {
       if (typeof cloneInto === 'function' && pageWin && pageWin.Object && pageWin.Object.defineProperty) {
         const desc = cloneInto(
           { value: fn, writable: true, enumerable: true, configurable: true },
-          window,
+          scope,
           { cloneFunctions: true }
         );
         pageWin.Object.defineProperty(target, prop, desc);
         return true;
       }
       const exported = typeof exportFunction === 'function'
-        ? exportFunction(fn, window)
+        ? exportFunction(fn, scope)
         : fn;
       Object.defineProperty(target, prop, {
         value: exported,
@@ -196,7 +208,7 @@
     } catch (_) {
       try {
         const exported = typeof exportFunction === 'function'
-          ? exportFunction(fn, window)
+          ? exportFunction(fn, scope)
           : fn;
         Object.defineProperty(target, prop, {
           value: exported,
@@ -282,8 +294,8 @@
 
       // Also attach capture listeners directly on main-world targets when wrappedJSObject exists
       if (window.wrappedJSObject && typeof exportFunction === 'function') {
-        const exportedStopVis = exportFunction(stopVisibilityEvent, window);
-        const exportedStopBlur = exportFunction(stopWindowBlur, window);
+        const exportedStopVis = exportFunction(stopVisibilityEvent, pageWin);
+        const exportedStopBlur = exportFunction(stopWindowBlur, pageWin);
         for (const evt of ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'freeze']) {
           try { pageWin.addEventListener(evt, exportedStopVis, true); } catch (_) {}
           try { pageDoc.addEventListener(evt, exportedStopVis, true); } catch (_) {}
@@ -338,8 +350,11 @@
       if (!target || target.tagName !== 'VIDEO') return;
       activeVideoEl = target;
       lastPlayingAt = Date.now();
-      userExplicitlyPaused = false;
-      autoResumeRetries = 0;
+      // Only clear userExplicitlyPaused on genuine play; NEVER reset autoResumeRetries here
+      // (doing so immediately on play caused infinite pause<->play oscillation loops!).
+      if (Date.now() - lastAutoResumeAt > 300) {
+        userExplicitlyPaused = false;
+      }
       if (desiredLoop && !target.loop) target.loop = true;
       syncPlayerObserver();
     }, true);
@@ -349,8 +364,9 @@
       if (!target || target.tagName !== 'VIDEO') return;
       activeVideoEl = target;
       lastPlayingAt = Date.now();
-      userExplicitlyPaused = false;
-      autoResumeRetries = 0;
+      if (Date.now() - lastAutoResumeAt > 300) {
+        userExplicitlyPaused = false;
+      }
       if (desiredLoop && !target.loop) target.loop = true;
     }, true);
 
@@ -361,6 +377,11 @@
       if (now - lastPlayingAt > 800) {
         activeVideoEl = target;
         lastPlayingAt = now;
+      }
+      // Reset auto-resume retry budget ONLY after >= 2.5s of stable continuous playback
+      if (autoResumeRetries > 0 && lastAutoResumeAt > 0 && (now - lastAutoResumeAt) >= 2500) {
+        autoResumeRetries = 0;
+        autoResumeWindowTimestamps = [];
       }
     }, true);
 
@@ -374,7 +395,9 @@
     document.addEventListener('ended', (e) => {
       const target = e.target;
       if (!target || target.tagName !== 'VIDEO') return;
+      clearPendingResumeTimer();
       autoResumeRetries = 0;
+      autoResumeWindowTimestamps = [];
     }, true);
 
     document.addEventListener('pause', (e) => {
@@ -390,20 +413,38 @@
       // Respect explicit user pause taps/clicks/keyboard shortcuts
       if (now - lastUserGestureAt < 900) {
         userExplicitlyPaused = true;
+        clearPendingResumeTimer();
         return;
       }
 
-      const inPipWindow = pipActive || now < pipPreparingUntil;
+      // While Android PiP is active, Kotlin's GeckoEngineController is the single authoritative
+      // PiP recovery owner — never race against native pause/play controls or fight audio focus!
+      if (pipActive) {
+        return;
+      }
+
+      const inPreparingWindow = now < pipPreparingUntil;
       const inProtectedTransition =
-        inPipWindow ||
+        inPreparingWindow ||
         (cfg.youtubeBackgroundPlay && (isActuallyHidden() || (now - lastTransitionAt < 2500)));
       const wasRecentlyPlaying = lastPlayingAt > 0 && (now - lastPlayingAt < 4000);
 
-      if (inProtectedTransition && (inPipWindow || wasRecentlyPlaying) && autoResumeRetries < 4) {
+      // Sliding-window circuit breaker: if >= 2 auto-resumes already happened in 4s, stop fighting!
+      autoResumeWindowTimestamps = autoResumeWindowTimestamps.filter((ts) => (now - ts) < 4000);
+      if (autoResumeWindowTimestamps.length >= 2) {
+        clearPendingResumeTimer();
+        return;
+      }
+
+      if (inProtectedTransition && (inPreparingWindow || wasRecentlyPlaying) && autoResumeRetries < 2) {
         autoResumeRetries++;
-        const attemptDelay = autoResumeRetries === 1 ? 40 : 180;
-        setTimeout(() => {
-          if (!userExplicitlyPaused && v.isConnected && v.paused && !v.ended && shouldProtectPlayback()) {
+        autoResumeWindowTimestamps.push(now);
+        clearPendingResumeTimer();
+        const attemptDelay = autoResumeRetries === 1 ? 140 : 320;
+        pendingResumeTimer = setTimeout(() => {
+          pendingResumeTimer = null;
+          if (!userExplicitlyPaused && !pipActive && v.isConnected && v.paused && !v.ended && shouldProtectPlayback()) {
+            lastAutoResumeAt = Date.now();
             v.play().catch(() => {});
           }
         }, attemptDelay);
@@ -660,29 +701,37 @@
         // Pre-arm protection BEFORE Android's onPause/resize fires, without flashing PiP CSS yet
         return;
       }
+      const wasAlreadyPip = pipActive;
       pipActive = true;
       pipEnteredAt = now;
-      userExplicitlyPaused = false;
-      autoResumeRetries = 0;
+      clearPendingResumeTimer();
       document.documentElement.classList.add('aether-yt-pip');
-      ensureVideoPlaying();
-      setTimeout(() => {
-        if (pipActive && !userExplicitlyPaused) ensureVideoPlaying();
-      }, 200);
-      setTimeout(() => {
-        if (pipActive && !userExplicitlyPaused) ensureVideoPlaying();
-      }, 780);
+      if (!wasAlreadyPip) {
+        userExplicitlyPaused = false;
+        autoResumeRetries = 0;
+        autoResumeWindowTimestamps = [];
+        // Let Kotlin's GeckoEngineController own recovery; only nudge once if paused at entry
+        pendingResumeTimer = setTimeout(() => {
+          pendingResumeTimer = null;
+          if (pipActive && !userExplicitlyPaused) ensureVideoPlaying();
+        }, 180);
+      }
     } else {
       pipActive = false;
       pipPreparingUntil = 0;
       userExplicitlyPaused = false;
       autoResumeRetries = 0;
+      autoResumeWindowTimestamps = [];
+      clearPendingResumeTimer();
       document.documentElement.classList.remove('aether-yt-pip');
     }
   }
 
   // --- 5. Handle Config Updates, PiP Mode & Native YouTube Commands ---
-  browser.runtime.onMessage.addListener((msg) => {
+  browser.runtime.onMessage.addListener((msg, sender) => {
+    if (sender && sender.id && browser.runtime && browser.runtime.id && sender.id !== browser.runtime.id) {
+      return;
+    }
     if (!msg || typeof msg !== 'object') return;
 
     if (msg.type === 'configUpdate' && msg.config) {
@@ -723,23 +772,29 @@
         }
         case 'ensurePlay':
           if (!userExplicitlyPaused && v.paused && !v.ended) {
+            lastAutoResumeAt = Date.now();
             v.play().catch(() => {});
           }
           break;
         case 'play':
+          clearPendingResumeTimer();
           userExplicitlyPaused = false;
           autoResumeRetries = 0;
+          autoResumeWindowTimestamps = [];
           lastPlayingAt = Date.now();
           v.play().catch(() => {});
           break;
         case 'pause':
+          clearPendingResumeTimer();
           userExplicitlyPaused = true;
           v.pause();
           break;
         case 'playPause':
+          clearPendingResumeTimer();
           if (v.paused) {
             userExplicitlyPaused = false;
             autoResumeRetries = 0;
+            autoResumeWindowTimestamps = [];
             lastPlayingAt = Date.now();
             v.play().catch(() => {});
           } else {

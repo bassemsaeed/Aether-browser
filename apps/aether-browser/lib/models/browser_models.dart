@@ -276,8 +276,9 @@ class BrowserTab {
   final int lastActiveAt;
   final int sortOrder;
 
-  late final bool isHomePage =
-      url.isEmpty || url == kHomeUrl || url == 'about:blank';
+  late final bool isHomePage = url.isEmpty ||
+      url == kHomeUrl ||
+      (url == 'about:blank' && parentTabId == null);
 
   late final String _parsedHost = _extractHost(url);
 

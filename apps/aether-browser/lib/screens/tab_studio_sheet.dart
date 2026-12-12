@@ -48,7 +48,16 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
 
         List<BrowserTab> filteredTabs;
         if (_query.isNotEmpty) {
-          final pool = _searchAllSpaces ? ctrl.allTabs : allSpaceTabs;
+          final pool = _searchAllSpaces
+              ? ctrl.allTabs.where((t) {
+                  if (t.isPrivate && !space.isPrivate) return false;
+                  final tabSpace = ctrl.spaces.firstWhere(
+                    (s) => s.id == t.spaceId,
+                    orElse: () => space,
+                  );
+                  return !ctrl.isSpaceCurrentlyLocked(tabSpace);
+                })
+              : allSpaceTabs;
           filteredTabs = pool
               .where((t) =>
                   t.title.toLowerCase().contains(_query) ||
@@ -1012,6 +1021,7 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
                   accentColor: spaceColor,
                   size: 28,
                   borderRadius: 8,
+                  isPrivate: tab.isPrivate,
                 )
               else
                 CircleAvatar(
@@ -1185,6 +1195,7 @@ class _TabStudioScreenState extends State<TabStudioScreen> {
                         accentColor: spaceColor,
                         size: 26,
                         borderRadius: 7,
+                        isPrivate: tab.isPrivate,
                       )
                     else
                       Icon(

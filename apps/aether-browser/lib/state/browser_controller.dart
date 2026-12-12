@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/browser_models.dart';
@@ -233,13 +234,15 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
   String _glanceTitle = '';
   bool _glanceLoading = false;
   int _glanceProgress = 0;
+  bool _glanceCanGoBack = false;
+  bool _extensionPopupOpen = false;
 
   // Zen Locked Spaces session unlock state (auto-relocks after 5m inactivity)
   final Set<String> _unlockedSpaceIds = {};
   Timer? _spaceRelockTimer;
 
   PendingExtensionInstall? _pendingExtensionInstall;
-  PendingJsPrompt? _pendingJsPrompt;
+  final List<PendingJsPrompt> _jsPromptQueue = [];
   PageContextMenuEvent? _pendingContextMenu;
 
   // Persistence state: per-slice dirty flags, atomic file storage, coalescing lock
@@ -249,6 +252,9 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
   bool _dirtyHistory = false;
   bool _dirtyLibrary = false;
   bool _dirtyExtensions = false;
+  bool _hydratedHistory = false;
+  bool _hydratedLibrary = false;
+  bool _hydratedExtensions = false;
   bool _isSaving = false;
   bool _savePending = false;
   Future<void>? _hydrationFuture;
@@ -333,8 +339,12 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
 
   PendingExtensionInstall? get pendingExtensionInstall =>
       _pendingExtensionInstall;
-  PendingJsPrompt? get pendingJsPrompt => _pendingJsPrompt;
+  PendingJsPrompt? get pendingJsPrompt =>
+      _jsPromptQueue.isEmpty ? null : _jsPromptQueue.first;
   PageContextMenuEvent? get pendingContextMenu => _pendingContextMenu;
+  bool get glanceCanGoBack => _glanceCanGoBack;
+  bool get isExtensionPopupOpen => _extensionPopupOpen;
+  bool hasTab(String tabId) => _tabsById.containsKey(tabId);
 
   BrowserSpace get activeSpace => _spacesById[_activeSpaceId] ?? _spaces.first;
 
@@ -402,7 +412,15 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
 
   bool isSiteAllowlisted(String url) {
     final h = hostOf(url);
-    return h.isNotEmpty && _allowlistedHostSet.contains(h);
+    if (h.isEmpty) return false;
+    if (_allowlistedHostSet.contains(h)) return true;
+    int dot = h.indexOf('.');
+    while (dot >= 0 && dot + 1 < h.length) {
+      final parent = h.substring(dot + 1);
+      if (_allowlistedHostSet.contains(parent)) return true;
+      dot = h.indexOf('.', dot + 1);
+    }
+    return false;
   }
 
   bool isForceDarkForUrl(String url) {
@@ -980,6 +998,9 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
       _applyHistoryData(data);
       _applyLibraryData(data);
       _applyExtensionsData(data);
+      _hydratedHistory = true;
+      _hydratedLibrary = true;
+      _hydratedExtensions = true;
       _migratedFromLegacy = true;
     } catch (e) {
       debugPrint('[BrowserController] boot load error: $e');
@@ -1004,20 +1025,62 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
       bool histUpdated = false;
 
       if (extData != null) {
+        final preBoosts = Map<String, SiteBoost>.from(_boosts);
+        final preForceDark = Map<String, bool>.from(_forceDarkSites);
+        final preAllowlist = List<String>.from(_allowlistedHosts);
+        final preZapped = Map<String, List<String>>.from(_zappedSelectors);
         _applyExtensionsData(extData);
+        if (_dirtyExtensions) {
+          _boosts.addAll(preBoosts);
+          _forceDarkSites.addAll(preForceDark);
+          for (final h in preAllowlist) {
+            if (!_allowlistedHosts.contains(h)) _allowlistedHosts.add(h);
+          }
+          preZapped.forEach((k, v) {
+            final merged = List<String>.from(_zappedSelectors[k] ?? const []);
+            for (final s in v) {
+              if (!merged.contains(s)) merged.add(s);
+            }
+            _zappedSelectors[k] = merged;
+          });
+        }
         _ensureDefaultUserscripts();
         _rebuildAllowlistIndex();
         extUpdated = true;
       }
+      _hydratedExtensions = true;
+
       if (libData != null) {
+        final preBookmarks = List<BookmarkItem>.from(_bookmarks);
+        final preDownloads = List<DownloadItem>.from(_downloads);
         _applyLibraryData(libData);
+        if (_dirtyLibrary) {
+          final bmUrls = _bookmarks.map((b) => b.url).toSet();
+          for (final b in preBookmarks) {
+            if (bmUrls.add(b.url)) _bookmarks.insert(0, b);
+          }
+          final dlIds = _downloads.map((d) => d.id).toSet();
+          for (final d in preDownloads) {
+            if (dlIds.add(d.id)) _downloads.insert(0, d);
+          }
+        }
         _rebuildBookmarkIndex();
         libUpdated = true;
       }
+      _hydratedLibrary = true;
+
       if (histData != null) {
+        final preHistory = List<HistoryEntry>.from(_history);
         _applyHistoryData(histData);
+        if (_dirtyHistory) {
+          final seen = _history.map((h) => h.url).toSet();
+          for (final h in preHistory) {
+            if (seen.add(h.url)) _history.insert(0, h);
+          }
+        }
         histUpdated = true;
       }
+      _hydratedHistory = true;
 
       if (extUpdated) {
         _syncActiveTabChrome();
@@ -1029,7 +1092,13 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
       if (extUpdated || libUpdated || histUpdated) {
         notifyListeners();
       }
+      if (_dirtyHistory || _dirtyLibrary || _dirtyExtensions) {
+        _schedulePersist();
+      }
     } catch (e) {
+      _hydratedHistory = true;
+      _hydratedLibrary = true;
+      _hydratedExtensions = true;
       debugPrint('[BrowserController] deferred hydration error: $e');
     }
   }
@@ -1213,14 +1282,14 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
       do {
         _savePending = false;
         final writeBoot = _dirtyBoot;
-        final writeHistory = _dirtyHistory;
-        final writeLibrary = _dirtyLibrary;
-        final writeExtensions = _dirtyExtensions;
+        final writeHistory = _dirtyHistory && _hydratedHistory;
+        final writeLibrary = _dirtyLibrary && _hydratedLibrary;
+        final writeExtensions = _dirtyExtensions && _hydratedExtensions;
 
-        _dirtyBoot = false;
-        _dirtyHistory = false;
-        _dirtyLibrary = false;
-        _dirtyExtensions = false;
+        if (writeBoot) _dirtyBoot = false;
+        if (writeHistory) _dirtyHistory = false;
+        if (writeLibrary) _dirtyLibrary = false;
+        if (writeExtensions) _dirtyExtensions = false;
 
         final writes = <Future<void>>[];
 
@@ -1293,9 +1362,9 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
         }
       } while (_savePending ||
           _dirtyBoot ||
-          _dirtyHistory ||
-          _dirtyLibrary ||
-          _dirtyExtensions);
+          (_dirtyHistory && _hydratedHistory) ||
+          (_dirtyLibrary && _hydratedLibrary) ||
+          (_dirtyExtensions && _hydratedExtensions));
     } catch (e) {
       debugPrint('[BrowserController] save error: $e');
     } finally {
@@ -1327,6 +1396,11 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
           _glanceTitle = nextTitle;
           _syncGlance();
         }
+      } else if (type == 'navigationState') {
+        final nextBack = event['canGoBack'] as bool?;
+        if (nextBack != null) {
+          _glanceCanGoBack = nextBack;
+        }
       } else if (type == 'pageStart') {
         _glanceLoading = true;
         _glanceProgress = 12;
@@ -1351,6 +1425,15 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
         if (url.isEmpty || url == 'about:blank') return;
         bool resetBlocked = false;
         final newHost = hostOf(url);
+        if (tabId == _activeTabId) {
+          if (_zapperActive) {
+            _zapperActive = false;
+            _syncLayoutMode();
+          }
+          if (_isFullScreen) {
+            _setFullScreenState(false);
+          }
+        }
         _updateTab(
           tabId,
           (t) {
@@ -1360,9 +1443,13 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
               url: url,
               isSleeping: false,
               isReaderMode: false,
+              faviconUrl: isNewOrigin ? '' : t.faviconUrl,
+              themeColorHex: isNewOrigin ? '' : t.themeColorHex,
               trackersBlocked: isNewOrigin ? 0 : t.trackersBlocked,
               blockedDomains: isNewOrigin ? const [] : t.blockedDomains,
-              lastActiveAt: DateTime.now().millisecondsSinceEpoch,
+              lastActiveAt: tabId == _activeTabId
+                  ? DateTime.now().millisecondsSinceEpoch
+                  : t.lastActiveAt,
             );
           },
           persist: true,
@@ -1392,7 +1479,13 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
         break;
 
       case 'pageStart':
-        if (tabId == _activeTabId) progressNotifier.value = 12;
+        if (tabId == _activeTabId) {
+          progressNotifier.value = 12;
+          if (_zapperActive) {
+            _zapperActive = false;
+            _syncLayoutMode();
+          }
+        }
         _updateTab(
           tabId,
           (t) => t.copyWith(isLoading: true, progress: 12),
@@ -1417,6 +1510,16 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
           _isInPipMode = nextPip;
           _syncLayoutMode();
           notifyListeners();
+        }
+        break;
+
+      case 'extensionPopupState':
+        _extensionPopupOpen = event['open'] as bool? ?? false;
+        break;
+
+      case 'closeTabRequest':
+        if (tabId.isNotEmpty && _tabsById.containsKey(tabId)) {
+          closeTab(tabId);
         }
         break;
 
@@ -1497,7 +1600,9 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
               'host': host,
               'selector': selector,
             });
-            _schedulePersist(extensions: true);
+            if (!activeTab.isPrivate) {
+              _schedulePersist(extensions: true);
+            }
             showBanner('Zapped element on $host');
           }
         }
@@ -1525,7 +1630,13 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
             }
           }
         }
-        target ??= _findTab(_activeTabId);
+        // Fallback by host match ONLY on the active tab (never let a different background host overwrite activeTab!)
+        if (target == null && url.isNotEmpty) {
+          final active = _findTab(_activeTabId);
+          if (active != null && !active.isHomePage && active.displayHost == hostOf(url)) {
+            target = active;
+          }
+        }
         if (target != null && !target.isHomePage) {
           _updateTab(
             target.id,
@@ -1550,7 +1661,14 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
       case 'newTabRequest':
         final url = event['url'] as String? ?? '';
         final openerId = event['openerTabId'] as String?;
-        if (url.isNotEmpty) {
+        final adopted = event['adopted'] as bool? ?? false;
+        if (adopted && tabId.isNotEmpty) {
+          adoptPopupTab(
+            tabId: tabId,
+            url: url,
+            openerTabId: openerId,
+          );
+        } else if (url.isNotEmpty) {
           openUrlInNewTab(url, activate: true, openerTabId: openerId);
         }
         break;
@@ -1577,11 +1695,7 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
 
       case 'fullScreen':
         final nextFs = event['fullScreen'] as bool? ?? false;
-        if (_isFullScreen != nextFs) {
-          _isFullScreen = nextFs;
-          _syncLayoutMode();
-          notifyListeners();
-        }
+        _setFullScreenState(nextFs);
         break;
 
       case 'contextMenu':
@@ -1596,6 +1710,7 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
 
       case 'downloadStarted':
         final id = event['id'] as String? ?? _genId('dl');
+        final isPrivateDl = (event['isPrivate'] as bool?) ?? activeTab.isPrivate;
         final item = DownloadItem(
           id: id,
           filename: event['filename'] as String? ?? 'file',
@@ -1611,21 +1726,29 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
           _downloads.removeRange(_kDownloadsCap, _downloads.length);
         }
         showBanner('Downloading ${item.filename}');
-        _schedulePersist(library: true);
+        if (!isPrivateDl) {
+          _schedulePersist(library: true);
+        }
         _bumpDownloadsVersion();
         notifyListeners();
         break;
 
       case 'downloadUpdated':
+      case 'downloadProgress':
         final id = event['id'] as String? ?? '';
         final idx = _downloads.indexWhere((d) => d.id == id);
         if (idx >= 0) {
           final prev = _downloads[idx];
+          final total = (event['totalBytes'] as num?)?.toInt() ?? prev.totalBytes;
+          final downloaded = (event['downloadedBytes'] as num?)?.toInt() ?? prev.downloadedBytes;
+          final rawProg = (event['progress'] as num?)?.toInt();
+          final computedProg = rawProg ??
+              (total > 0 ? ((downloaded * 100) ~/ total).clamp(0, 100) : prev.progress);
           final next = prev.copyWith(
             status: event['status'] as String?,
-            progress: (event['progress'] as num?)?.toInt(),
-            downloadedBytes: (event['downloadedBytes'] as num?)?.toInt(),
-            totalBytes: (event['totalBytes'] as num?)?.toInt(),
+            progress: (event['status'] == 'completed') ? 100 : computedProg,
+            downloadedBytes: downloaded,
+            totalBytes: total,
             filePath: event['filePath'] as String?,
           );
           _downloads[idx] = next;
@@ -1636,7 +1759,9 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
           _bumpDownloadsVersion();
           // Persist & notify global listeners ONLY on status transitions, never on 700ms progress ticks!
           if (statusChanged) {
-            _schedulePersist(library: true);
+            if (!activeTab.isPrivate) {
+              _schedulePersist(library: true);
+            }
             notifyListeners();
           }
         }
@@ -1660,16 +1785,18 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
         break;
 
       case 'jsPrompt':
-        _pendingJsPrompt = PendingJsPrompt(
-          promptId: event['promptId'] as String? ?? '',
-          type: event['promptType'] as String? ?? 'alert',
-          title: event['title'] as String? ?? '',
-          message: event['message'] as String? ?? '',
-          defaultValue: event['defaultValue'] as String? ?? '',
-          choices: (event['choices'] as List?)
-                  ?.map((e) => e.toString())
-                  .toList() ??
-              const [],
+        _jsPromptQueue.add(
+          PendingJsPrompt(
+            promptId: event['promptId'] as String? ?? '',
+            type: event['promptType'] as String? ?? 'alert',
+            title: event['title'] as String? ?? '',
+            message: event['message'] as String? ?? '',
+            defaultValue: event['defaultValue'] as String? ?? '',
+            choices: (event['choices'] as List?)
+                    ?.map((e) => e.toString())
+                    .toList() ??
+                const [],
+          ),
         );
         _bumpAlertsVersion();
         break;
@@ -1819,16 +1946,49 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
-  void setBottomBarHidden(bool hidden) {
+  void setBottomBarHidden(bool hidden, {bool syncEngine = false}) {
+    if (syncEngine) {
+      _bridge.setChromeHidden(hidden);
+    }
     if (_bottomBarHidden == hidden) return;
     _bottomBarHidden = hidden;
     _syncBottomBarHidden();
+  }
+
+  void _setFullScreenState(bool nextFs) {
+    if (_isFullScreen == nextFs) return;
+    _isFullScreen = nextFs;
+    try {
+      SystemChrome.setEnabledSystemUIMode(
+        nextFs ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
+      );
+    } catch (_) {}
+    _syncLayoutMode();
+    notifyListeners();
+  }
+
+  Future<void> exitFullScreen() async {
+    if (!_isFullScreen) return;
+    await _bridge.exitFullScreen(_activeTabId);
+    _setFullScreenState(false);
+  }
+
+  Future<void> closeExtensionPopup() async {
+    if (!_extensionPopupOpen) return;
+    _extensionPopupOpen = false;
+    await _bridge.closeExtensionPopup();
+  }
+
+  Future<void> goBackInGlance() async {
+    if (_glanceUrl == null) return;
+    await _bridge.goBack('__glance__');
   }
 
   Future<void> toggleCompactMode() async {
     final next = !_settings.compactMode;
     _bottomBarHidden = next;
     _syncBottomBarHidden();
+    _bridge.setChromeHidden(next);
     await updateSettings(_settings.copyWith(compactMode: next));
     showBanner(next ? 'Compact Mode enabled' : 'Compact Mode off');
   }
@@ -1936,8 +2096,19 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
         if (s.isLocked) _unlockedSpaceIds.add(s.id);
       }
       _scheduleSpaceRelock();
-      if (!activeTab.isHomePage) {
-        _attachTabToEngine(activeTab);
+      final spaceTabs = tabsInSpace(_activeSpaceId);
+      if (spaceTabs.isEmpty) {
+        createTab(spaceId: _activeSpaceId, activate: true);
+      } else {
+        final cur = _findTab(_activeTabId);
+        if (cur == null || (!cur.isEssential && cur.spaceId != _activeSpaceId)) {
+          final latest = spaceTabs.reduce(
+            (a, b) => a.lastActiveAt >= b.lastActiveAt ? a : b,
+          );
+          activateTab(latest.id);
+        } else if (!cur.isHomePage) {
+          _attachTabToEngine(cur);
+        }
       }
       _syncLayoutMode();
       notifyListeners();
@@ -2043,7 +2214,8 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
   }) {
     final idx = _spaces.indexWhere((s) => s.id == spaceId);
     if (idx < 0) return;
-    _spaces[idx] = _spaces[idx].copyWith(
+    final prev = _spaces[idx];
+    final next = prev.copyWith(
       name: name,
       iconKey: iconKey,
       colorValue: colorValue,
@@ -2052,7 +2224,23 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
       isLocked: isLocked,
       routingPattern: routingPattern,
     );
+    _spaces[idx] = next;
     _rebuildSpaceIndices();
+    if (!next.isPrivate && prev.useContainerIsolation != next.useContainerIsolation) {
+      final affected = _tabs
+          .where((t) => t.spaceId == spaceId && !t.isEssential && !t.isHomePage)
+          .toList();
+      if (affected.isNotEmpty) {
+        final ids = affected.map((t) => t.id).toList();
+        unawaited(_bridge.closeTabs(ids).then((_) {
+          if (_disposed) return;
+          final cur = _findTab(_activeTabId);
+          if (cur != null && ids.contains(cur.id) && !isSpaceCurrentlyLocked(activeSpace)) {
+            _attachTabToEngine(cur);
+          }
+        }));
+      }
+    }
     _schedulePersist(boot: true);
     _syncActiveTabChrome();
     _syncLayoutMode();
@@ -2065,13 +2253,19 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
         .where((t) => t.spaceId == spaceId && !t.isEssential)
         .map((t) => t.id)
         .toList();
-    if (_splitTabId != null && toCloseIds.contains(_splitTabId)) {
+    final deletingActiveSpace = _activeSpaceId == spaceId;
+    final hadSplitInSpace =
+        _splitTabId != null && toCloseIds.contains(_splitTabId);
+    if (hadSplitInSpace) {
       _splitTabId = null;
-      await _bridge.detachSplit();
     }
-    if (toCloseIds.isNotEmpty) {
-      await _bridge.closeTabs(toCloseIds);
+    if (toCloseIds.contains(_mediaTabId)) {
+      _isMediaPlaying = false;
+      _isMediaMuted = false;
+      _mediaTabId = '';
+      _syncMedia();
     }
+
     _tabs.removeWhere((t) => t.spaceId == spaceId && !t.isEssential);
     _folders.removeWhere((f) => f.spaceId == spaceId);
     _spaces.removeWhere((s) => s.id == spaceId);
@@ -2085,9 +2279,41 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
         _tabs[i] = _tabs[i].copyWith(spaceId: fallbackSpaceId);
       }
     }
+
+    // Synchronously ensure `_tabs` is never empty before any await
+    if (_tabs.isEmpty) {
+      final fallbackSpace = _spaceForId(fallbackSpaceId);
+      final replacement = BrowserTab(
+        id: _genId('tab'),
+        spaceId: fallbackSpaceId,
+        url: kHomeUrl,
+        title: 'New Tab',
+        isPrivate: fallbackSpace.isPrivate,
+        lastActiveAt: DateTime.now().millisecondsSinceEpoch,
+        sortOrder: 0,
+      );
+      _tabs.add(replacement);
+      _activeSpaceId = fallbackSpaceId;
+      _activeTabId = replacement.id;
+    } else if (deletingActiveSpace || !_tabs.any((t) => t.id == _activeTabId)) {
+      _activeSpaceId = fallbackSpaceId;
+      final fallbackTabs = _tabs
+          .where((t) => !t.isEssential && t.spaceId == fallbackSpaceId)
+          .toList();
+      _activeTabId =
+          fallbackTabs.isNotEmpty ? fallbackTabs.first.id : _tabs.first.id;
+    }
     _rebuildTabIndices();
 
-    if (_activeSpaceId == spaceId) {
+    if (hadSplitInSpace) {
+      await _bridge.detachSplit();
+    }
+    if (toCloseIds.isNotEmpty) {
+      await _bridge.closeTabs(toCloseIds);
+    }
+    if (_disposed) return;
+
+    if (deletingActiveSpace) {
       await switchSpace(fallbackSpaceId);
       return;
     }
@@ -2168,6 +2394,9 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
         }
       }
       if (targetIds.isNotEmpty) {
+        final closedActive = targetIdSet.contains(_activeTabId);
+        final closedSplit =
+            _splitTabId != null && targetIdSet.contains(_splitTabId);
         _tabs.removeWhere((t) => targetIdSet.contains(t.id));
         for (int i = 0; i < _tabs.length; i++) {
           if (_tabs[i].parentTabId != null &&
@@ -2175,9 +2404,8 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
             _tabs[i] = _tabs[i].copyWith(clearParentTab: true);
           }
         }
-        if (_splitTabId != null && targetIdSet.contains(_splitTabId)) {
+        if (closedSplit) {
           _splitTabId = null;
-          await _bridge.detachSplit();
         }
         if (targetIdSet.contains(_mediaTabId)) {
           _isMediaPlaying = false;
@@ -2185,24 +2413,63 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
           _mediaTabId = '';
           _syncMedia();
         }
-        _rebuildTabIndices();
-        await _bridge.closeTabs(targetIds);
 
-        if (targetIdSet.contains(_activeTabId)) {
-          switchedActive = true;
+        // Synchronously pick or create replacement before any await so `_tabs` is never empty
+        String? nextActiveId;
+        BrowserTab? createdReplacement;
+        if (closedActive || _tabs.isEmpty) {
+          if (_isFullScreen) _setFullScreenState(false);
           progressNotifier.value = 0;
           blockedCountNotifier.value = 0;
           _zapperActive = false;
-          final remaining = tabsInSpace(_activeSpaceId);
-          if (remaining.isEmpty) {
-            await createTab(spaceId: _activeSpaceId, activate: true);
-          } else {
+          final remaining = _tabs
+              .where((t) => !t.isEssential && t.spaceId == _activeSpaceId)
+              .toList();
+          if (remaining.isNotEmpty) {
             final next = remaining.reduce(
               (a, b) => a.lastActiveAt >= b.lastActiveAt ? a : b,
             );
-            await activateTab(next.id);
+            nextActiveId = next.id;
+            _activeTabId = next.id;
+          } else {
+            final space = _spaceForId(_activeSpaceId);
+            final replacement = BrowserTab(
+              id: _genId('tab'),
+              spaceId: _activeSpaceId,
+              url: kHomeUrl,
+              title: 'New Tab',
+              isPrivate: space.isPrivate,
+              lastActiveAt: DateTime.now().millisecondsSinceEpoch,
+              sortOrder: 0,
+            );
+            _tabs.add(replacement);
+            _activeTabId = replacement.id;
+            createdReplacement = replacement;
           }
         }
+        _rebuildTabIndices();
+        _folders.removeWhere((f) => toRemove.contains(f.id));
+
+        if (closedSplit) {
+          await _bridge.detachSplit();
+        }
+        await _bridge.closeTabs(targetIds);
+        if (_disposed) return;
+
+        if (closedActive) {
+          switchedActive = true;
+          if (nextActiveId != null) {
+            await activateTab(nextActiveId);
+          } else if (createdReplacement != null) {
+            await _bridge.deactivatePrimary();
+            if (_disposed) return;
+            _schedulePersist(boot: true);
+            _syncAllScopedNotifiers(bumpTabs: true);
+            notifyListeners();
+          }
+        }
+      } else {
+        _folders.removeWhere((f) => toRemove.contains(f.id));
       }
     } else {
       final parentId = _folders
@@ -2224,8 +2491,8 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
         }
       }
       _rebuildTabIndices();
+      _folders.removeWhere((f) => toRemove.contains(f.id));
     }
-    _folders.removeWhere((f) => toRemove.contains(f.id));
     _schedulePersist(boot: true);
     if (!switchedActive) {
       _syncAllScopedNotifiers(bumpTabs: true);
@@ -2242,6 +2509,7 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
           ids.contains(t.folderId) &&
           t.id != _activeTabId &&
           t.id != _splitTabId &&
+          !(t.id == _mediaTabId && _isMediaPlaying) &&
           !t.isPinned &&
           !t.isEssential &&
           !t.isSleeping &&
@@ -2296,12 +2564,14 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
       title: url == kHomeUrl ? 'New Tab' : url,
       isPrivate: space.isPrivate,
       isSleeping: !activate && url != kHomeUrl,
-      lastActiveAt: now,
+      // Background tabs start with lastActiveAt = 0 so closing a foreground tab never jumps to an unvisited tab
+      lastActiveAt: activate ? now : 0,
       sortOrder: _nextSortOrderForSpace(targetSpaceId),
     );
     _tabs.add(tab);
     _rebuildTabIndices();
     if (activate) {
+      if (_isFullScreen) _setFullScreenState(false);
       _activeSpaceId = targetSpaceId;
       _activeTabId = tab.id;
       _bottomBarHidden = _settings.compactMode;
@@ -2324,6 +2594,70 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
     return tab;
   }
 
+  /// Adopts a child GeckoSession created natively in GeckoSession.NavigationDelegate.onNewSession
+  /// (preserves window.opener, OAuth/payment popups, and about:blank initial navigations without
+  /// converting them to aether://home or double-loading).
+  Future<BrowserTab> adoptPopupTab({
+    required String tabId,
+    required String url,
+    String? openerTabId,
+  }) async {
+    final existing = _findTab(tabId);
+    if (existing != null) {
+      await activateTab(tabId);
+      return existing;
+    }
+    final opener = openerTabId != null ? _findTab(openerTabId) : null;
+    final targetSpaceId = opener?.spaceId ?? _activeSpaceId;
+    final space = _spaceForId(targetSpaceId);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final initialUrl = url.trim().isEmpty ? 'about:blank' : url.trim();
+    final tab = BrowserTab(
+      id: tabId,
+      spaceId: targetSpaceId,
+      folderId: opener?.folderId,
+      parentTabId: openerTabId,
+      url: initialUrl,
+      title: initialUrl == 'about:blank' ? 'Loading…' : hostOf(initialUrl),
+      isPrivate: opener?.isPrivate ?? space.isPrivate,
+      isDesktopMode: opener?.isDesktopMode ?? false,
+      isSleeping: false,
+      isLoading: true,
+      progress: 12,
+      lastActiveAt: now,
+      sortOrder: _nextSortOrderForSpace(targetSpaceId),
+    );
+    _tabs.add(tab);
+    if (_isFullScreen) _setFullScreenState(false);
+    _activeSpaceId = targetSpaceId;
+    _activeTabId = tab.id;
+    _bottomBarHidden = _settings.compactMode;
+    _zapperActive = false;
+    _rebuildTabIndices();
+    progressNotifier.value = 12;
+    blockedCountNotifier.value = 0;
+
+    // Update UI onstage first, then attach the already-open GeckoSession without calling loadUri
+    _syncAllScopedNotifiers(bumpTabs: true);
+    notifyListeners();
+
+    await _bridge.switchTab(
+      tabId: tab.id,
+      url: initialUrl,
+      isPrivate: tab.isPrivate,
+      desktopMode: tab.isDesktopMode,
+      contextId: tab.isEssential ? 'aether_essentials' : space.containerContextId,
+      loadIfNew: false,
+      forceLoad: false,
+    );
+    if (_disposed) return tab;
+    _enforceMaxWarmTabs(emitNotify: false);
+    if (!tab.isPrivate) {
+      _schedulePersist(boot: true);
+    }
+    return tab;
+  }
+
   Future<BrowserTab> openUrlInNewTab(
     String rawInput, {
     bool activate = true,
@@ -2342,10 +2676,15 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> activateTab(String tabId) async {
+    if (tabId == _splitTabId && tabId != _activeTabId) {
+      await swapSplitPanes();
+      return;
+    }
     final idx = _tabIndexById[tabId];
     if (idx == null || idx < 0 || idx >= _tabs.length) return;
     final tab = _tabs[idx];
 
+    if (_isFullScreen) _setFullScreenState(false);
     if (!tab.isEssential) {
       _activeSpaceId = tab.spaceId;
     }
@@ -2412,6 +2751,15 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
         isSleeping: false,
       ),
     );
+    // Re-open session under the new container context (aether_essentials vs space container)
+    final updated = _findTab(tabId);
+    if (updated != null && !updated.isHomePage) {
+      unawaited(_bridge.closeTab(tabId).then((_) {
+        if (!_disposed && _activeTabId == tabId) {
+          _attachTabToEngine(updated);
+        }
+      }));
+    }
     showBanner(next ? 'Added to Zen Essentials' : 'Removed from Essentials');
   }
 
@@ -2492,11 +2840,73 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
     final tab = _findTab(tabId);
     if (tab == null) return;
 
+    final wasActive = _activeTabId == tabId;
+    final openerId = tab.parentTabId;
+    final fallbackSpaceId = tab.isEssential ? _activeSpaceId : tab.spaceId;
+
     // Remove synchronously FIRST so rapid double-taps can never close the same tab twice.
     _tabs.removeWhere((t) => t.id == tabId);
     for (int i = 0; i < _tabs.length; i++) {
       if (_tabs[i].parentTabId == tabId) {
         _tabs[i] = _tabs[i].copyWith(clearParentTab: true);
+      }
+    }
+
+    // Choose the next active tab synchronously BEFORE any await so `_tabs` is NEVER empty during an await!
+    String? nextTabIdToActivate;
+    BrowserTab? createdReplacement;
+    if (wasActive) {
+      if (_isFullScreen) _setFullScreenState(false);
+      progressNotifier.value = 0;
+      blockedCountNotifier.value = 0;
+      _zapperActive = false;
+
+      // 1. Always return to the opener/parent tab first when closing a popup or child tab!
+      if (openerId != null && _tabs.any((t) => t.id == openerId)) {
+        nextTabIdToActivate = openerId;
+      } else {
+        final remaining = _tabs
+            .where((t) => !t.isEssential && t.spaceId == fallbackSpaceId)
+            .toList();
+        if (remaining.isNotEmpty) {
+          final next = remaining.reduce((a, b) {
+            if (a.lastActiveAt != b.lastActiveAt) {
+              return a.lastActiveAt > b.lastActiveAt ? a : b;
+            }
+            // Tie-breaker: prefer a real webpage over a blank Start Page
+            if (a.isHomePage != b.isHomePage) {
+              return a.isHomePage ? b : a;
+            }
+            return b;
+          });
+          nextTabIdToActivate = next.id;
+        } else {
+          final essentials = _tabs.where((t) => t.isEssential).toList();
+          if (essentials.isNotEmpty) {
+            final nextEss = essentials.reduce(
+              (a, b) => a.lastActiveAt >= b.lastActiveAt ? a : b,
+            );
+            nextTabIdToActivate = nextEss.id;
+          } else {
+            final space = _spaceForId(fallbackSpaceId);
+            final replacement = BrowserTab(
+              id: _genId('tab'),
+              spaceId: fallbackSpaceId,
+              url: kHomeUrl,
+              title: 'New Tab',
+              isPrivate: space.isPrivate,
+              lastActiveAt: DateTime.now().millisecondsSinceEpoch,
+              sortOrder: 0,
+            );
+            _tabs.add(replacement);
+            _activeSpaceId = fallbackSpaceId;
+            _activeTabId = replacement.id;
+            createdReplacement = replacement;
+          }
+        }
+      }
+      if (nextTabIdToActivate != null) {
+        _activeTabId = nextTabIdToActivate;
       }
     }
     _rebuildTabIndices();
@@ -2518,21 +2928,21 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     await _bridge.closeTab(tabId);
+    if (_disposed) return;
 
-    final fallbackSpaceId = tab.isEssential ? _activeSpaceId : tab.spaceId;
-    if (_activeTabId == tabId) {
-      progressNotifier.value = 0;
-      blockedCountNotifier.value = 0;
-      _zapperActive = false;
-      final remaining = tabsInSpace(fallbackSpaceId);
-      if (remaining.isEmpty) {
-        await createTab(spaceId: fallbackSpaceId, activate: true);
+    if (wasActive) {
+      if (nextTabIdToActivate != null) {
+        await activateTab(nextTabIdToActivate);
         return;
-      } else {
-        final next = remaining.reduce(
-          (a, b) => a.lastActiveAt >= b.lastActiveAt ? a : b,
-        );
-        await activateTab(next.id);
+      }
+      if (createdReplacement != null) {
+        await _bridge.deactivatePrimary();
+        if (_disposed) return;
+        if (!createdReplacement.isPrivate) {
+          _schedulePersist(boot: true);
+        }
+        _syncAllScopedNotifiers(bumpTabs: true);
+        notifyListeners();
         return;
       }
     }
@@ -2765,7 +3175,8 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
         url: other.url,
         isPrivate: other.isPrivate,
         desktopMode: other.isDesktopMode,
-        contextId: space.containerContextId,
+        contextId:
+            other.isEssential ? 'aether_essentials' : space.containerContextId,
       );
     }
     showBanner('Split View active');
@@ -2802,7 +3213,9 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
         url: secondary.url,
         isPrivate: secondary.isPrivate,
         desktopMode: secondary.isDesktopMode,
-        contextId: sp.containerContextId,
+        contextId: secondary.isEssential
+            ? 'aether_essentials'
+            : sp.containerContextId,
       );
     } else {
       await _bridge.detachSplit();
@@ -2843,6 +3256,7 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
     _glanceTitle = title.isNotEmpty ? title : hostOf(url);
     _glanceLoading = true;
     _glanceProgress = 10;
+    _glanceCanGoBack = false;
     _syncGlance();
     await _bridge.openGlance(
       url: url,
@@ -2859,6 +3273,7 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
     _glanceTitle = '';
     _glanceLoading = false;
     _glanceProgress = 0;
+    _glanceCanGoBack = false;
 
     final now = DateTime.now().millisecondsSinceEpoch;
     final tab = BrowserTab(
@@ -2875,12 +3290,15 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
     _tabs.add(tab);
     _activeTabId = tab.id;
     _rebuildTabIndices();
+    // Bring primary GeckoViewport onstage BEFORE attaching the promoted session
+    _syncAllScopedNotifiers(bumpTabs: true);
+    notifyListeners();
+
     await _bridge.promoteGlance(tab.id);
+    if (_disposed) return;
     if (!tab.isPrivate) {
       _schedulePersist(boot: true);
     }
-    _syncAllScopedNotifiers(bumpTabs: true);
-    notifyListeners();
   }
 
   Future<void> closeGlance() async {
@@ -2889,6 +3307,7 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
     _glanceTitle = '';
     _glanceLoading = false;
     _glanceProgress = 0;
+    _glanceCanGoBack = false;
     _syncGlance();
     await _bridge.closeGlance();
   }
@@ -2919,6 +3338,7 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
       final t = _tabs[i];
       if (t.id != _activeTabId &&
           t.id != _splitTabId &&
+          !(t.id == _mediaTabId && _isMediaPlaying) &&
           !t.isPinned &&
           !t.isEssential &&
           !t.isSleeping &&
@@ -2948,6 +3368,7 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
       final t = _tabs[i];
       if (t.id != _activeTabId &&
           t.id != _splitTabId &&
+          !(t.id == _mediaTabId && _isMediaPlaying) &&
           !t.isPinned &&
           !t.isEssential &&
           !t.isSleeping &&
@@ -2973,6 +3394,7 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
         .where((t) =>
             t.id != _activeTabId &&
             t.id != _splitTabId &&
+            !(t.id == _mediaTabId && _isMediaPlaying) &&
             !t.isPinned &&
             !t.isEssential &&
             !t.isSleeping &&
@@ -3136,9 +3558,12 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
       url: resolved,
     ));
 
+    final activeIsPrivate = activeSpace.isPrivate;
     for (final t in _tabs) {
-      if (!t.isHomePage &&
-          (t.lowerDisplayTitle.contains(q) || t.lowerUrl.contains(q))) {
+      if (t.isHomePage) continue;
+      if (t.isPrivate && !activeIsPrivate) continue;
+      if (isSpaceCurrentlyLocked(_spaceForId(t.spaceId))) continue;
+      if (t.lowerDisplayTitle.contains(q) || t.lowerUrl.contains(q)) {
         seenUrls.add(t.url);
         results.add(OmniboxSuggestion(
           type: 'tab',
@@ -3189,6 +3614,83 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
     return results;
   }
 
+  Future<void> navigateTab(String tabId, String rawInput) async {
+    if (tabId == _activeTabId) {
+      await navigateCurrentTab(rawInput);
+      return;
+    }
+    final tab = _findTab(tabId);
+    if (tab == null) {
+      await navigateCurrentTab(rawInput);
+      return;
+    }
+    final url = resolveInputToUrl(rawInput);
+    if (url == kHomeUrl) {
+      _updateTab(
+        tab.id,
+        (t) => t.copyWith(
+          url: kHomeUrl,
+          title: 'New Tab',
+          isLoading: false,
+          progress: 0,
+          canGoBack: false,
+          canGoForward: false,
+          faviconUrl: '',
+          themeColorHex: '',
+          isReaderMode: false,
+          trackersBlocked: 0,
+          blockedDomains: const [],
+        ),
+        persist: true,
+      );
+      if (tab.id == _splitTabId) {
+        await _bridge.detachSplit();
+      }
+      await _bridge.closeTab(tab.id);
+      _syncLayoutMode();
+      return;
+    }
+
+    final wasHome = tab.isHomePage || tab.isSleeping;
+    final newOrigin = tab.displayHost != hostOf(url);
+    _updateTab(
+      tab.id,
+      (t) => t.copyWith(
+        url: url,
+        title: Uri.tryParse(url)?.host ?? url,
+        isLoading: true,
+        progress: 10,
+        isSleeping: false,
+        isReaderMode: false,
+        faviconUrl: newOrigin ? '' : t.faviconUrl,
+        themeColorHex: newOrigin ? '' : t.themeColorHex,
+        trackersBlocked: 0,
+        blockedDomains: const [],
+        lastActiveAt: DateTime.now().millisecondsSinceEpoch,
+      ),
+      persist: true,
+    );
+    _syncLayoutMode();
+
+    if (tab.id == _splitTabId) {
+      if (wasHome) {
+        final space = _spaceForId(tab.spaceId);
+        await _bridge.attachSplitTab(
+          tabId: tab.id,
+          url: url,
+          isPrivate: tab.isPrivate,
+          desktopMode: tab.isDesktopMode,
+          contextId:
+              tab.isEssential ? 'aether_essentials' : space.containerContextId,
+        );
+      } else {
+        await _bridge.loadUrl(tabId: tab.id, url: url);
+      }
+    } else {
+      await _bridge.loadUrl(tabId: tab.id, url: url);
+    }
+  }
+
   Future<void> navigateCurrentTab(String rawInput) async {
     final url = resolveInputToUrl(rawInput);
 
@@ -3205,6 +3707,7 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     final tab = activeTab;
+    if (_isFullScreen) _setFullScreenState(false);
     setBottomBarHidden(_settings.compactMode);
 
     if (url == kHomeUrl) {
@@ -3218,6 +3721,10 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
           title: 'New Tab',
           isLoading: false,
           progress: 0,
+          canGoBack: false,
+          canGoForward: false,
+          faviconUrl: '',
+          themeColorHex: '',
           isReaderMode: false,
           trackersBlocked: 0,
           blockedDomains: const [],
@@ -3225,11 +3732,13 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
         persist: true,
       );
       _syncLayoutMode();
+      await _bridge.closeTab(tab.id);
       await _bridge.deactivatePrimary();
       return;
     }
 
     final wasHome = tab.isHomePage || tab.isSleeping;
+    final newOrigin = tab.displayHost != hostOf(url);
     progressNotifier.value = 10;
     blockedCountNotifier.value = 0;
     _zapperActive = false;
@@ -3242,6 +3751,8 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
         progress: 10,
         isSleeping: false,
         isReaderMode: false,
+        faviconUrl: newOrigin ? '' : t.faviconUrl,
+        themeColorHex: newOrigin ? '' : t.themeColorHex,
         trackersBlocked: 0,
         blockedDomains: const [],
         lastActiveAt: DateTime.now().millisecondsSinceEpoch,
@@ -3497,7 +4008,9 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
     if (!_settings.adBlockEnabled) {
       _allowlistedHosts.remove(h);
       _allowlistedHostSet.remove(h);
-      _schedulePersist(extensions: true);
+      if (!activeTab.isPrivate) {
+        _schedulePersist(extensions: true);
+      }
       await updateSettings(_settings.copyWith(adBlockEnabled: true));
       showBanner('Shield ON for $h');
       return;
@@ -3514,7 +4027,9 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
     await _bridge.updateCoreExtensionDelta('setAllowlistedHosts', {
       'allowlistedHosts': List<String>.from(_allowlistedHosts),
     });
-    _schedulePersist(extensions: true);
+    if (!activeTab.isPrivate) {
+      _schedulePersist(extensions: true);
+    }
     _syncActiveTabChrome();
     notifyListeners();
   }
@@ -3548,7 +4063,9 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
       'host': host,
       'boost': boost.toJson(),
     });
-    _schedulePersist(extensions: true);
+    if (!activeTab.isPrivate) {
+      _schedulePersist(extensions: true);
+    }
     _syncActiveTabChrome();
     notifyListeners();
   }
@@ -3567,7 +4084,9 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
       'host': host,
       'enabled': next,
     });
-    _schedulePersist(extensions: true);
+    if (!activeTab.isPrivate) {
+      _schedulePersist(extensions: true);
+    }
     _syncActiveTabChrome();
     notifyListeners();
     showBanner(next ? 'Force Dark ON for $host' : 'Force Dark OFF for $host');
@@ -3807,9 +4326,8 @@ class BrowserController extends ChangeNotifier with WidgetsBindingObserver {
     String? textValue,
     int? choiceIndex,
   }) async {
-    final p = _pendingJsPrompt;
-    if (p == null) return;
-    _pendingJsPrompt = null;
+    if (_jsPromptQueue.isEmpty) return;
+    final p = _jsPromptQueue.removeAt(0);
     _bumpAlertsVersion();
     await _bridge.respondJsPrompt(
       promptId: p.promptId,

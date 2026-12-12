@@ -214,4 +214,206 @@ void main() {
       ctrl.dispose();
     });
   });
+
+  group('v1.6.0 Bug-Fix Regression Tests', () {
+    test('adoptPopupTab and closeTab return directly to opener tab (not New Tab or background tab)', () async {
+      final ctrl = BrowserController();
+      await ctrl.init();
+
+      // Open main webpage in initial tab (opener)
+      await ctrl.navigateCurrentTab('https://news.example.com/article');
+      final openerId = ctrl.activeTabId;
+
+      // Also open a blank New Tab and a background tab to try to confuse fallback ordering
+      await ctrl.createTab(url: kHomeUrl, activate: false);
+      await ctrl.createTab(url: 'https://background.example.org', activate: false);
+
+      // Re-activate opener, then simulate native onNewSession popup (about:blank -> target)
+      await ctrl.activateTab(openerId);
+      final popup = await ctrl.adoptPopupTab(
+        tabId: 'tab_pop_1',
+        url: 'about:blank',
+        openerTabId: openerId,
+      );
+      expect(ctrl.activeTabId, popup.id);
+      expect(popup.parentTabId, openerId);
+      expect(popup.isHomePage, isFalse, reason: 'Popup about:blank must NOT become aether://home');
+
+      // Closing the popup MUST return directly to openerId
+      await ctrl.closeTab(popup.id);
+      expect(ctrl.activeTabId, openerId);
+      expect(ctrl.activeTab.url, 'https://news.example.com/article');
+
+      ctrl.dispose();
+    });
+
+    test('closeTab on popup opened from an Essential tab returns to the Essential opener', () async {
+      final ctrl = BrowserController();
+      await ctrl.init();
+
+      await ctrl.navigateCurrentTab('https://mail.example.com');
+      final essId = ctrl.activeTabId;
+      ctrl.toggleEssentialTab(essId);
+      expect(ctrl.activeTab.isEssential, isTrue);
+
+      final popup = await ctrl.adoptPopupTab(
+        tabId: 'tab_pop_ess',
+        url: 'https://auth.example.com/login',
+        openerTabId: essId,
+      );
+      expect(ctrl.activeTabId, popup.id);
+
+      await ctrl.closeTab(popup.id);
+      expect(ctrl.activeTabId, essId);
+
+      ctrl.dispose();
+    });
+
+    test('closeTab on last remaining tab never leaves tabs empty or throws StateError', () async {
+      final ctrl = BrowserController();
+      await ctrl.init();
+
+      expect(ctrl.allTabs.length, 1);
+      final onlyId = ctrl.activeTabId;
+      final closeFuture = ctrl.closeTab(onlyId);
+      // Even synchronously mid-await, activeTab must remain valid!
+      expect(ctrl.allTabs, isNotEmpty);
+      expect(() => ctrl.activeTab, returnsNormally);
+      await closeFuture;
+
+      expect(ctrl.allTabs.length, 1);
+      expect(ctrl.activeTab.isHomePage, isTrue);
+      expect(ctrl.activeTabId, isNot(equals(onlyId)));
+
+      ctrl.dispose();
+    });
+
+    test('activateTab on split secondary tab swaps panes cleanly and navigateTab targets secondary', () async {
+      final ctrl = BrowserController();
+      await ctrl.init();
+
+      await ctrl.navigateCurrentTab('https://one.example.com');
+      final firstId = ctrl.activeTabId;
+      final second = await ctrl.createTab(url: kHomeUrl, activate: false);
+
+      await ctrl.openSplitViewWithTab(second.id);
+      expect(ctrl.layoutModeNotifier.value.isSplitView, isTrue);
+      expect(ctrl.activeTabId, firstId);
+      expect(ctrl.splitTabId, second.id);
+
+      // Navigating secondary split pane must NOT overwrite primary tab
+      await ctrl.navigateTab(second.id, 'https://two.example.com');
+      expect(ctrl.activeTab.url, 'https://one.example.com');
+      expect(ctrl.splitTab?.url, 'https://two.example.com');
+
+      // Activating splitTabId swaps panes instead of breaking split view
+      await ctrl.activateTab(second.id);
+      expect(ctrl.layoutModeNotifier.value.isSplitView, isTrue);
+      expect(ctrl.activeTabId, second.id);
+      expect(ctrl.splitTabId, firstId);
+
+      ctrl.dispose();
+    });
+
+    test('getSuggestions excludes locked-space tabs and cross-private tabs', () async {
+      final ctrl = BrowserController();
+      await ctrl.init();
+
+      // Create locked space with a secret tab, then lock it
+      ctrl.createSpace(
+        name: 'Vault',
+        iconKey: 'lock',
+        colorValue: 0xFF8B5CF6,
+        isLocked: true,
+      );
+      await ctrl.navigateCurrentTab('https://vault-secret-unique.example.com');
+      ctrl.lockSpacesNow();
+
+      // Create private space with a private tab
+      final privateSpace = ctrl.spaces.firstWhere((s) => s.isPrivate);
+      await ctrl.createTab(
+        spaceId: privateSpace.id,
+        url: 'https://private-secret-unique.example.com',
+        activate: false,
+      );
+
+      // Switch back to normal space and search omnibox
+      final normalSpace = ctrl.spaces.firstWhere((s) => !s.isPrivate && !s.isLocked);
+      await ctrl.switchSpace(normalSpace.id);
+
+      final vaultHits = ctrl.getSuggestions('vault-secret-unique');
+      expect(vaultHits.where((s) => s.type == 'tab'), isEmpty);
+
+      final privateHits = ctrl.getSuggestions('private-secret-unique');
+      expect(privateHits.where((s) => s.type == 'tab'), isEmpty);
+
+      ctrl.dispose();
+    });
+
+    test('JS prompt queue preserves FIFO order when multiple prompts arrive back-to-back', () async {
+      final ctrl = BrowserController();
+      await ctrl.init();
+
+      ctrl.handleNativeEventForTest({
+        'type': 'jsPrompt',
+        'promptId': 'p1',
+        'promptType': 'alert',
+        'title': 'First',
+        'message': 'Msg 1',
+      });
+      ctrl.handleNativeEventForTest({
+        'type': 'jsPrompt',
+        'promptId': 'p2',
+        'promptType': 'confirm',
+        'title': 'Second',
+        'message': 'Msg 2',
+      });
+
+      expect(ctrl.pendingJsPrompt?.promptId, 'p1');
+      await ctrl.respondJsPrompt(confirmed: true);
+      expect(ctrl.pendingJsPrompt?.promptId, 'p2');
+      await ctrl.respondJsPrompt(confirmed: false);
+      expect(ctrl.pendingJsPrompt, isNull);
+
+      ctrl.dispose();
+    });
+
+    test('isSiteAllowlisted matches parent domain and navigateCurrentTab(home) clears metadata & closes session', () async {
+      final ctrl = BrowserController();
+      await ctrl.init();
+
+      await ctrl.toggleAdBlockerForSite('https://example.com/page');
+      expect(ctrl.isSiteAllowlisted('https://example.com'), isTrue);
+      expect(ctrl.isSiteAllowlisted('https://sub.example.com/watch'), isTrue);
+      expect(ctrl.isSiteAllowlisted('https://notexample.com'), isFalse);
+
+      await ctrl.navigateCurrentTab('https://alpha.example.org');
+      ctrl.handleNativeEventForTest({
+        'type': 'navigationState',
+        'tabId': ctrl.activeTabId,
+        'canGoBack': true,
+        'canGoForward': true,
+      });
+      ctrl.handleNativeEventForTest({
+        'type': 'pageMeta',
+        'tabId': ctrl.activeTabId,
+        'url': 'https://alpha.example.org',
+        'faviconUrl': 'https://alpha.example.org/favicon.ico',
+        'themeColor': '#112233',
+      });
+      expect(ctrl.activeTab.canGoBack, isTrue);
+      expect(ctrl.activeTab.faviconUrl, isNotEmpty);
+
+      methodLog.clear();
+      await ctrl.navigateCurrentTab(kHomeUrl);
+      expect(ctrl.activeTab.isHomePage, isTrue);
+      expect(ctrl.activeTab.canGoBack, isFalse);
+      expect(ctrl.activeTab.canGoForward, isFalse);
+      expect(ctrl.activeTab.faviconUrl, isEmpty);
+      expect(ctrl.activeTab.themeColorHex, isEmpty);
+      expect(methodLog.any((c) => c.method == 'closeTab'), isTrue);
+
+      ctrl.dispose();
+    });
+  });
 }
