@@ -8,12 +8,15 @@ import '../../core/constants/app_constants.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/formatters.dart';
 import '../../domain/models/app_settings.dart';
+import '../../domain/models/audio_fx.dart';
+import '../../providers/audio_fx_provider.dart';
 import '../../providers/library_provider.dart';
 import '../../providers/player_provider.dart';
 import '../../providers/settings_provider.dart';
 import '../../shared/widgets/cadence_artwork.dart';
 import '../../shared/widgets/track_options_sheet.dart';
 import '../../shared/widgets/waveform_scrubber.dart';
+import 'audio_fx_sheet.dart';
 import 'lyrics_sheet.dart';
 import 'queue_sheet.dart';
 
@@ -432,12 +435,25 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                         label: 'Lyrics',
                         onTap: () => showLyricsSheet(context, track),
                       ),
-                      _UtilityChip(
-                        icon: LucideIcons.gauge,
-                        label: '${player.speed.toStringAsFixed(player.speed == player.speed.roundToDouble() ? 0 : 2)}x',
-                        active: player.speed != 1.0,
-                        accent: accent,
-                        onTap: () => _showSpeedSheet(context, ref, player.speed),
+                      Consumer(
+                        builder: (context, ref, _) {
+                          final fx = ref.watch(audioFxProvider);
+                          final presetLabel = VibePreset.all
+                              .where((p) => p.id == fx.presetId)
+                              .firstOrNull
+                              ?.name;
+                          return _UtilityChip(
+                            icon: LucideIcons.audioWaveform,
+                            label: fx.isActive
+                                ? (presetLabel == 'Slowed + Reverb'
+                                    ? 'Slowed'
+                                    : (presetLabel ?? 'FX On'))
+                                : 'FX',
+                            active: fx.isActive,
+                            accent: accent,
+                            onTap: () => showAudioFxSheet(context),
+                          );
+                        },
                       ),
                       _UtilityChip(
                         icon: LucideIcons.moon,
@@ -460,44 +476,6 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                 ],
               ),
             ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  void _showSpeedSheet(BuildContext context, WidgetRef ref, double current) {
-    final t = context.tokens;
-    showModalBottomSheet<void>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Playback speed', style: ctx.text.titleLarge),
-              const SizedBox(height: 16),
-              Wrap(
-                spacing: 10,
-                runSpacing: 10,
-                children: AppConstants.playbackSpeeds.map((speed) {
-                  final selected = (speed - current).abs() < 0.01;
-                  return ChoiceChip(
-                    selected: selected,
-                    label: Text('${speed}x', style: t.monoStyle.copyWith(
-                      color: selected ? t.accent : t.ink,
-                    )),
-                    onSelected: (_) {
-                      ref.read(settingsProvider.notifier).hapticSelection();
-                      ref.read(playerProvider.notifier).setSpeed(speed);
-                      Navigator.pop(ctx);
-                    },
-                  );
-                }).toList(),
-              ),
-            ],
           ),
         ),
       ),

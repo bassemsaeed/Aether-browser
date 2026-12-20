@@ -3,12 +3,13 @@ class AppConstants {
 
   static const String appName = 'Cadence';
   static const String appTagline = 'Quiet precision for your music.';
-  static const String appVersion = '1.0.0';
+  static const String appVersion = '1.1.0';
 
   // Platform channel identifiers
   static const String ytdlpMethodChannel = 'com.cadence.music/ytdlp';
   static const String ytdlpEventChannel = 'com.cadence.music/ytdlp_events';
   static const String shareMethodChannel = 'com.cadence.music/share';
+  static const String audioFxMethodChannel = 'com.cadence.music/audiofx';
 
   // Database
   static const String databaseName = 'cadence_library.db';

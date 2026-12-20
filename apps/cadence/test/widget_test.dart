@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:cadence/core/utils/formatters.dart';
 import 'package:cadence/core/utils/url_parser.dart';
+import 'package:cadence/domain/models/audio_fx.dart';
 import 'package:cadence/domain/models/download_task.dart';
 import 'package:cadence/domain/models/lyrics_data.dart';
 import 'package:cadence/domain/models/media_info.dart';
@@ -148,6 +149,21 @@ void main() {
       final restored = DownloadTask.fromMap(task.toMap());
       expect(restored.phase, DownloadPhase.completed);
       expect(restored.format, 'opus');
+    });
+
+    test('AudioFxState applies Slowed + Reverb preset and round-trips JSON', () {
+      const initial = AudioFxState();
+      final slowed = initial.applyPreset(VibePreset.slowedReverb);
+      expect(slowed.enabled, isTrue);
+      expect(slowed.isActive, isTrue);
+      expect(slowed.speed, slowed.pitch);
+      expect(slowed.reverbMix, greaterThan(0.5));
+
+      final restored = AudioFxState.fromPrefsJson(slowed.toPrefsJson());
+      expect(restored.presetId, VibePreset.slowedReverb.id);
+      expect(restored.speed, closeTo(0.85, 0.001));
+      expect(restored.bandGainsDb.length, 5);
+      expect(restored.reverbWarmth, closeTo(0.80, 0.001));
     });
   });
 }

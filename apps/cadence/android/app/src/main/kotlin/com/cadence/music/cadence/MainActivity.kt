@@ -20,6 +20,7 @@ class MainActivity : AudioServiceActivity() {
 
     private val shareChannelName = "com.cadence.music/share"
     private var ytDlpBridge: YtDlpBridge? = null
+    private var audioFxEngine: AudioFxEngine? = null
     private var shareChannel: MethodChannel? = null
     private var pendingSharedText: String? = null
     private var pendingImportResult: MethodChannel.Result? = null
@@ -31,6 +32,10 @@ class MainActivity : AudioServiceActivity() {
             appContext = applicationContext,
             onRequestAudioPicker = ::launchNativeAudioPicker,
         ).also {
+            it.attach(flutterEngine.dartExecutor.binaryMessenger)
+        }
+
+        audioFxEngine = AudioFxEngine().also {
             it.attach(flutterEngine.dartExecutor.binaryMessenger)
         }
 
@@ -123,6 +128,8 @@ class MainActivity : AudioServiceActivity() {
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         pendingImportResult?.success(emptyList<Map<String, Any?>>())
         pendingImportResult = null
+        audioFxEngine?.detach()
+        audioFxEngine = null
         ytDlpBridge?.detach()
         ytDlpBridge = null
         shareChannel?.setMethodCallHandler(null)

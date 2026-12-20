@@ -58,6 +58,15 @@ class SettingsNotifier extends Notifier<AppSettings> {
   Future<void> setProxyUrl(String url) => _update(state.copyWith(proxyUrl: url.trim()));
   Future<void> setYtDlpChannel(String channel) => _update(state.copyWith(ytDlpChannel: channel));
   Future<void> setLibrarySort(String sort) => _update(state.copyWith(librarySort: sort));
+
+  Future<void> setLyricsStyle(LyricsStyleMode mode) => _update(state.copyWith(lyricsStyle: mode));
+  Future<void> setLyricsAnim(LyricsAnimPreset anim) => _update(state.copyWith(lyricsAnim: anim));
+  Future<void> setLyricsScale(double scale) =>
+      _update(state.copyWith(lyricsScale: scale.clamp(0.84, 1.24)));
+  Future<void> setLyricsKaraokeSweep(bool v) => _update(state.copyWith(lyricsKaraokeSweep: v));
+  Future<void> setLyricsDepthBlur(bool v) => _update(state.copyWith(lyricsDepthBlur: v));
+  Future<void> setLyricsOffsetMs(int ms) =>
+      _update(state.copyWith(lyricsOffsetMs: ms.clamp(-3000, 3000)));
 }
 
 final settingsProvider = NotifierProvider<SettingsNotifier, AppSettings>(SettingsNotifier.new);

@@ -8,6 +8,10 @@ enum ArtworkMotionStyle { breathe, vinyl, staticArt }
 
 enum AccentSourceMode { preset, systemDynamic, albumArt }
 
+enum LyricsStyleMode { fluid, editorial, spotlight }
+
+enum LyricsAnimPreset { spring, silk, snap }
+
 class AppSettings {
   const AppSettings({
     this.themeMode = ThemeMode.dark,
@@ -33,6 +37,12 @@ class AppSettings {
     this.proxyUrl = '',
     this.ytDlpChannel = 'STABLE',
     this.librarySort = 'added_desc',
+    this.lyricsStyle = LyricsStyleMode.fluid,
+    this.lyricsAnim = LyricsAnimPreset.spring,
+    this.lyricsScale = 1.0,
+    this.lyricsKaraokeSweep = true,
+    this.lyricsDepthBlur = false,
+    this.lyricsOffsetMs = 0,
   });
 
   final ThemeMode themeMode;
@@ -59,6 +69,14 @@ class AppSettings {
   final String proxyUrl;
   final String ytDlpChannel;
   final String librarySort;
+
+  // Lyrics visual & timing customization
+  final LyricsStyleMode lyricsStyle;
+  final LyricsAnimPreset lyricsAnim;
+  final double lyricsScale;
+  final bool lyricsKaraokeSweep;
+  final bool lyricsDepthBlur;
+  final int lyricsOffsetMs;
 
   double get cardRadius {
     switch (cornerStyle) {
@@ -107,6 +125,12 @@ class AppSettings {
     String? proxyUrl,
     String? ytDlpChannel,
     String? librarySort,
+    LyricsStyleMode? lyricsStyle,
+    LyricsAnimPreset? lyricsAnim,
+    double? lyricsScale,
+    bool? lyricsKaraokeSweep,
+    bool? lyricsDepthBlur,
+    int? lyricsOffsetMs,
   }) {
     return AppSettings(
       themeMode: themeMode ?? this.themeMode,
@@ -132,6 +156,12 @@ class AppSettings {
       proxyUrl: proxyUrl ?? this.proxyUrl,
       ytDlpChannel: ytDlpChannel ?? this.ytDlpChannel,
       librarySort: librarySort ?? this.librarySort,
+      lyricsStyle: lyricsStyle ?? this.lyricsStyle,
+      lyricsAnim: lyricsAnim ?? this.lyricsAnim,
+      lyricsScale: lyricsScale ?? this.lyricsScale,
+      lyricsKaraokeSweep: lyricsKaraokeSweep ?? this.lyricsKaraokeSweep,
+      lyricsDepthBlur: lyricsDepthBlur ?? this.lyricsDepthBlur,
+      lyricsOffsetMs: lyricsOffsetMs ?? this.lyricsOffsetMs,
     );
   }
 }

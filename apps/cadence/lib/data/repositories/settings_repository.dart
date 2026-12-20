@@ -14,6 +14,9 @@ class SettingsRepository {
     final miniIdx = _prefs.getInt('mini_player_style') ?? MiniPlayerStyle.floating.index;
     final motionIdx = _prefs.getInt('artwork_motion') ?? ArtworkMotionStyle.breathe.index;
 
+    final lyricsStyleIdx = _prefs.getInt('lyrics_style') ?? LyricsStyleMode.fluid.index;
+    final lyricsAnimIdx = _prefs.getInt('lyrics_anim') ?? LyricsAnimPreset.spring.index;
+
     return AppSettings(
       themeMode: ThemeMode.values[themeIndex.clamp(0, ThemeMode.values.length - 1)],
       amoledBlack: _prefs.getBool('amoled_black') ?? false,
@@ -38,6 +41,12 @@ class SettingsRepository {
       proxyUrl: _prefs.getString('proxy_url') ?? '',
       ytDlpChannel: _prefs.getString('ytdlp_channel') ?? 'STABLE',
       librarySort: _prefs.getString('library_sort') ?? 'added_desc',
+      lyricsStyle: LyricsStyleMode.values[lyricsStyleIdx.clamp(0, LyricsStyleMode.values.length - 1)],
+      lyricsAnim: LyricsAnimPreset.values[lyricsAnimIdx.clamp(0, LyricsAnimPreset.values.length - 1)],
+      lyricsScale: (_prefs.getDouble('lyrics_scale') ?? 1.0).clamp(0.84, 1.24),
+      lyricsKaraokeSweep: _prefs.getBool('lyrics_karaoke_sweep') ?? true,
+      lyricsDepthBlur: _prefs.getBool('lyrics_depth_blur') ?? false,
+      lyricsOffsetMs: (_prefs.getInt('lyrics_offset_ms') ?? 0).clamp(-3000, 3000),
     );
   }
 
@@ -69,6 +78,12 @@ class SettingsRepository {
       _prefs.setString('proxy_url', s.proxyUrl),
       _prefs.setString('ytdlp_channel', s.ytDlpChannel),
       _prefs.setString('library_sort', s.librarySort),
+      _prefs.setInt('lyrics_style', s.lyricsStyle.index),
+      _prefs.setInt('lyrics_anim', s.lyricsAnim.index),
+      _prefs.setDouble('lyrics_scale', s.lyricsScale),
+      _prefs.setBool('lyrics_karaoke_sweep', s.lyricsKaraokeSweep),
+      _prefs.setBool('lyrics_depth_blur', s.lyricsDepthBlur),
+      _prefs.setInt('lyrics_offset_ms', s.lyricsOffsetMs),
     ]);
   }
 }

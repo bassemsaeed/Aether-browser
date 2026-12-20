@@ -254,7 +254,9 @@ class CadenceAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
   }
 
   @override
-  Future<void> setSpeed(double speed) => _player.setSpeed(speed.clamp(0.5, 2.5));
+  Future<void> setSpeed(double speed) => _player.setSpeed(speed.clamp(0.5, 2.0));
+
+  Future<void> setPitch(double pitch) => _player.setPitch(pitch.clamp(0.5, 2.0));
 
   @override
   Future<void> stop() async {
